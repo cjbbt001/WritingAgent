@@ -40,3 +40,10 @@ it("rejects missing credentials and invalid endpoint protocols before requesting
   await expect(fetchRemoteModelIds("file:///secrets", "secret")).rejects.toThrow("HTTP or HTTPS");
   expect(fetcher).not.toHaveBeenCalled();
 });
+
+it("fetches a loopback model catalog without credentials", async () => {
+  const fetcher = vi.fn().mockResolvedValue(new Response('{"data":[{"id":"local-model"}]}'));
+  vi.stubGlobal("fetch", fetcher);
+  expect(await fetchRemoteModelIds("http://127.0.0.1:11434/v1", "")).toEqual(["local-model"]);
+  expect(fetcher.mock.calls[0][1].headers).not.toHaveProperty("authorization");
+});

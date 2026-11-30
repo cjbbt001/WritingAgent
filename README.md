@@ -1,35 +1,63 @@
-# Writing Agent
+# Draft One
 
-Windows-first Electron + React desktop writing workspace with a local Markdown library, Milkdown editor, and Pi agent runtime.
+**面向写作、内容创作与文稿生产的 Windows 桌面工作台。**
+
+把散落的笔记、参考资料和旧文章变成下一份文稿的起点。Draft One 把本地 Markdown 文库、编辑器和写作 Agent 放在同一个应用里，适合写文章、策划内容、做调研和准备汇报文稿。
+
+![Draft One 在编辑器旁检索策划笔记并整理写作重点](artifacts/ui/readme-writing.png)
+
+*用虚构的社区读书会素材和模拟模型演示招募文案的写作流程。*
+
+## 从素材到成稿
+
+| 写作环节 | Draft One 能做什么 |
+| --- | --- |
+| 找素材 | 按标题、路径或全文搜索笔记、草稿和旧文章 |
+| 搭结构 | 让 Agent 阅读原文、整理要点、提出提纲，并用 Markdown 链接标注引用的素材 |
+| 写初稿 | 让 Agent 把内容写进 Markdown 草稿，在同一页面继续编辑 |
+| 改文稿 | 选中一段交给 Agent 润色，逐项审核修改，也可以切换为自动写入 |
+| 收成稿 | 通过「标记为已发布」把草稿归档到成稿区，供之后的文稿继续参考 |
+
+## 核心功能
+
+### 写作与对话同屏
+
+左侧管理草稿和会话，中间写正文，右侧和 Agent 讨论。会话和草稿可以独立新建，打开的草稿和选中的文字可随消息提供给 Agent。编辑器支持 Markdown 表格、任务列表、粘贴图片、字数统计和保存状态。可用 `Ctrl+S` 手动保存，打开的文稿也会定时保存。
+
+### 在原文位置审核 AI 修改
+
+可以让 Agent 润色选段、补充一节或重写整篇。**审核模式**在编辑器里展示改动，可逐项接受或拒绝。**自动写入模式**会直接应用修改。Agent 可以阅读文库里的三类文档，写入权限限于草稿区。应用会检查保存冲突，避免覆盖刚被其他编辑器改过的内容。
+
+![草稿原文下方显示 Agent 的改写建议和审核按钮](artifacts/ui/readme-review.png)
+
+### 把素材、草稿和成稿留在本地
+
+选一个普通文件夹作为工作区。素材放在 `library/` 下，可以用子文件夹整理。草稿放在 `library/drafts/`，成稿放在 `library/published/`。三类文档都可在文库中编辑、搜索和移动，也可以用 `Ctrl+K` 快速打开。成稿归档后，Agent 仍能在下一次写作中检索和引用它们。
+
+![本地文库展示素材分类和一份社区读书会策划笔记](artifacts/ui/readme-library.png)
+
+### 自选模型和思考级别
+
+支持 DeepSeek、OpenAI 兼容 API 和本机 Ollama。可以保存多套连接配置、测试连接、拉取模型列表或手填模型 ID，并在对话中切换模型。可用的思考级别取决于模型配置，回复会记录实际使用的模型与级别。
+
+文稿以普通 Markdown 文件保存在本地，API 密钥使用系统安全存储加密。调用远程模型时，本轮所需的草稿上下文和检索结果会发送给所选服务。
+
+## 快速开始
+
+在 Windows 上准备 Node.js 22.19 或更新版本，然后在仓库目录运行以下命令。
 
 ```powershell
-npm install
+npm ci
 npm run dev
 ```
 
-Choose a workspace folder. Materials live in `library/`, editable drafts in `library/drafts/`, and completed writing in `library/published/`. Writing and Library switch using the horizontal icons beside the sidebar heading. The library does not invoke a model. Writing places the editor in the center and the Agent on the right; the panel icon hides and restores the Agent without losing its input.
+首次启动时选择本地工作区。如果需要使用 Agent，在设置中添加模型连接并测试，然后打开草稿开始写作。
 
-The composer includes the workspace selector, model ID, and thinking level. The bottom-left settings button configures DeepSeek or a custom OpenAI-compatible endpoint. API keys are encrypted using Electron safeStorage. Actual reasoning support and the effective level depend on the selected model and provider.
+`npm test` 运行测试，`npm run build` 构建应用，`npm run package` 在本地 `release/` 生成 Windows 安装包。
 
-In settings, **Fetch models** requests the current endpoint's `/models` catalog using the entered URL and API key. Choose a returned ID and save to make the catalog available in the composer. Model names remain the exact IDs returned by the endpoint; manual IDs remain supported when a provider has no model catalog. Fetching does not change the selected model or save settings automatically. Runtime identity in the system prompt identifies Writing Agent, Pi, and the configured provider/model ID; it does not claim to verify a provider's underlying model weights.
+## 进展与未完成内容
 
-Drafts save automatically and with Ctrl+S or the editor's save button. File rename, deletion, and “Mark published” are available in Library. Publishing moves a draft into `published/`; the agent cannot write there. If a draft changes externally, clean editors reload it and conflicting saves are rejected.
+- **当前进展** · Windows 桌面原型已跑通素材检索、草稿生成、原位审核和成稿归档。支持中文界面、本地文稿管理、自定义模型和 Windows 安装包构建。
+- **待完成** · 更强的素材检索与排序、可复用的写作风格配置、多平台内容导出，以及 GitHub Release 下载入口。
 
-```powershell
-npm test
-npm run build
-npm run package
-```
-
-Tests cover path boundaries, linked directories, full-text search, save conflicts, file management, secret storage, Strict Mode streaming, composer controls, and a complete Pi run using a local simulated model.
-
-For background renderer checks, run the app with a local debugging port:
-
-```powershell
-$env:REMOTE_DEBUGGING_PORT = '9229'
-npm run dev
-# In another terminal:
-node scripts/verify-renderer.mjs
-```
-
-The script checks Writing and Library at 1440×900 and 1280×800 and writes screenshots into `artifacts/ui/`.
+项目使用 Electron、React、TypeScript、Milkdown 和 Pi TypeScript SDK。

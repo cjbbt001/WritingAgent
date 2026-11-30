@@ -1,5 +1,5 @@
 {
-  "name": "writing-agent-desktop",
+  "name": "draft-one-desktop",
   "version": "0.1.0",
   "private": true,
   "type": "module",
@@ -17,6 +17,7 @@
     "@earendil-works/pi-ai": "1.5.2",
     "@earendil-works/pi-coding-agent": "1.5.2",
     "@milkdown/kit": "7.23.0",
+    "diff": "8.0.4",
     "lucide-react": "0.468.0",
     "react": "19.1.0",
     "react-dom": "19.1.0",
@@ -40,7 +41,8 @@
   },
   "build": {
     "appId": "dev.writingagent.desktop",
-    "productName": "Writing Agent",
+    "productName": "Draft One",
+    "electronDist": "node_modules/electron/dist",
     "directories": {
       "output": "release"
     },
@@ -48,10 +50,24 @@
       "out/**/*",
       "package.json"
     ],
+    "extraResources": [
+      {
+        "from": "resources/icon.png",
+        "to": "icon.png"
+      }
+    ],
     "win": {
+      "icon": "resources/icon.ico",
       "target": [
         "nsis"
       ]
+    },
+    "nsis": {
+      "oneClick": true,
+      "perMachine": false,
+      "createDesktopShortcut": "always",
+      "createStartMenuShortcut": true,
+      "shortcutName": "Draft One"
     }
   }
 }

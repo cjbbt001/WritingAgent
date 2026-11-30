@@ -3,8 +3,8 @@ import { mkdir, writeFile } from "node:fs/promises";
 
 // Inspect the running development app through its local debugging port.
 const targets = await (await fetch("http://127.0.0.1:9229/json/list")).json();
-const target = targets.find((item) => item.type === "page" && item.title === "Writing Agent");
-assert(target, "Writing Agent renderer was not found");
+const target = targets.find((item) => item.type === "page" && item.title === "Draft One");
+assert(target, "Draft One renderer was not found");
 const ws = new WebSocket(target.webSocketDebuggerUrl);
 await new Promise((resolve, reject) => { ws.onopen = resolve; ws.onerror = reject; });
 let sequence = 0;
@@ -37,12 +37,16 @@ try {
   assert(await evaluate("!!document.querySelector('.composer-footer select[aria-label=Model]')"));
   assert(await evaluate("!!document.querySelector('.composer-footer select[aria-label=\"Thinking strength\"]')"));
   assert(await evaluate("!document.querySelector('.view-toolbar select')"));
-  assert(await evaluate("!document.querySelector('.titlebar button')"));
+  assert(await evaluate("!!document.querySelector('.titlebar [title=\"Hide sidebar\"]')"));
   assert(await evaluate("!document.body.innerText.includes('<writing-context>')"));
   assert(await evaluate("document.querySelectorAll('.activity-rail button').length === 1"));
   assert(await evaluate("!document.querySelector('.sidebar-row svg')"));
   assert(await evaluate("!document.body.innerText.includes('Hide editor')"));
-  for (const [width, height] of [[1440, 900], [1280, 800]]) {
+  assert(await evaluate("!!document.querySelector('.workspace-sidebar [aria-label=\"Choose workspace\"]')"));
+  assert(await evaluate("!!document.querySelector('.drafts-group') && !document.querySelector('.composer-workspace')"));
+  assert(await evaluate("!!document.querySelector('.chat-pane .agent-pane-header') && !document.querySelector('.writing-view .view-toolbar')"));
+  assert(await evaluate("getComputedStyle(document.querySelector('.composer-select-wrap'), '::after').content === 'none'"));
+  for (const [width, height] of [[1440, 900], [1280, 800], [1060, 700]]) {
     await send("Emulation.setDeviceMetricsOverride", { width, height, deviceScaleFactor: 1, mobile: false });
     await settle();
     const layout = await evaluate(`(() => {
@@ -56,6 +60,13 @@ try {
     })()`);
     assert.equal(layout.scrollWidth, width);
     assert(layout.controlsFit, "Composer controls overflow the input");
+    assert(await evaluate(`(() => {
+      const controls = document.querySelector('.composer-controls').getBoundingClientRect();
+      const actions = document.querySelector('.composer-actions').getBoundingClientRect();
+      const workspace = document.querySelector('.workspace-picker').getBoundingClientRect();
+      const footer = document.querySelector('.composer-footer').getBoundingClientRect();
+      return controls.right <= actions.left && workspace.bottom <= innerHeight;
+    })()`), "Composer or workspace controls overlap");
     assert(layout.editorFirst, "Editor should be before the right Agent pane");
     assert(layout.horizontalModes, "Sidebar mode buttons should sit horizontally");
     assert(layout.titleSeparated, "Editable title should have a fine divider");
@@ -72,7 +83,7 @@ try {
     assert(await evaluate("!document.querySelector('.composer')"));
     if (await evaluate("!!document.querySelector('.file-row')")) {
       assert(await evaluate("[...document.querySelectorAll('.article-actions button')].some(button => button.textContent.includes('Mark published'))"));
-      assert(await evaluate("!!document.querySelector('.delete-button')"));
+      assert(await evaluate("!!document.querySelector('.delete-button') && !document.querySelector('.article-body .is-readonly')"));
     }
     const libraryImage = await send("Page.captureScreenshot", { format: "png" });
     await writeFile(`artifacts/ui/library-${width}.png`, Buffer.from(libraryImage.data, "base64"));

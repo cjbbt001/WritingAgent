@@ -9,3 +9,6 @@ Thumbs.db
 .env
 .env.*
 *.local
+
+# Local writing workspace
+/article/

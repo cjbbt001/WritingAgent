@@ -1,4 +1,8 @@
 export type AppMode = "writing" | "library";
+export type AppLanguage = "en" | "zh";
+export type AppTheme = "dark" | "light" | "system";
+export type EditorWidth = "narrow" | "medium" | "wide";
+export type DraftEditMode = "review" | "auto";
 
 export interface WorkspaceInfo {
   path: string;
@@ -16,23 +20,98 @@ export interface MarkdownFile {
   collection: "library" | "drafts" | "published";
 }
 
-export interface ModelConfig {
+export type ThinkingLevel = "off" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max";
+export const thinkingLevels: ThinkingLevel[] = ["off", "minimal", "low", "medium", "high", "xhigh", "max"];
+export type ThinkingLevelMap = Partial<Record<ThinkingLevel, string | null>>;
+
+export interface RemoteModel {
+  id: string;
+  thinkingLevelMap?: ThinkingLevelMap;
+  manual?: boolean;
+}
+
+export interface ApiProfile {
+  id: string;
+  name: string;
   provider: "deepseek" | "custom";
   baseUrl: string;
   model: string;
-  thinkingLevel: "off" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max";
+  apiKey: string;
+  hasApiKey: boolean;
+  availableModels: string[];
+  supportsReasoning?: boolean;
+}
+
+export interface ApiProfileSummary {
+  id: string;
+  name: string;
+  provider: "deepseek" | "custom";
+  baseUrl: string;
+  model: string;
+  hasApiKey: boolean;
+  availableModels: string[];
+  supportsReasoning?: boolean;
+  modelCapabilities?: RemoteModel[];
+  modelCatalog?: RemoteModel[];
+}
+
+export interface UiPreferences {
+  language: AppLanguage;
+  theme: AppTheme;
+  editorFontSize: number;
+  agentFontSize: number;
+  draftEditMode: DraftEditMode;
+  sessionTitleModel: { profileId: string; model: string } | null;
+  editorLineHeight: number;
+  editorWidth: EditorWidth;
+  showWordCount: boolean;
+  autoSaveMinutes: number;
+  showThinking: boolean;
+  customInstructions: string;
+}
+
+export interface AppSettings {
+  activeProfileId: string;
+  thinkingLevel: ThinkingLevel;
+  profiles: ApiProfileSummary[];
+  ui: UiPreferences;
+}
+
+export interface SaveProfileInput {
+  id?: string;
+  name: string;
+  provider: "deepseek" | "custom";
+  baseUrl: string;
+  model: string;
+  apiKey: string;
+  availableModels?: string[];
+  modelCapabilities?: RemoteModel[];
+  modelCatalog?: RemoteModel[];
+}
+
+export interface ModelConfig {
+  profileId?: string;
+  profileName?: string;
+  provider: "deepseek" | "custom";
+  baseUrl: string;
+  model: string;
+  thinkingLevel: ThinkingLevel;
   apiKey: string;
   hasApiKey: boolean;
   availableModels?: string[];
+  supportsReasoning?: boolean;
+  thinkingLevelMap?: ThinkingLevelMap;
 }
-
-export type ThinkingLevel = ModelConfig["thinkingLevel"];
 
 export interface ModelSummary {
   provider: ModelConfig["provider"];
   model: string;
   thinkingLevel: ThinkingLevel;
+  thinkingLevels: ThinkingLevel[];
   availableModels?: string[];
+  activeProfileId?: string;
+  activeProfileName?: string;
+  profiles?: ApiProfileSummary[];
 }
 
 export interface ChatSessionSummary {
@@ -42,49 +121,99 @@ export interface ChatSessionSummary {
   updatedAt: number;
 }
 
-export type AgentEvent =
+export interface DraftSelection { text: string; before: string; after: string }
+
+export interface PendingDraftEdit {
+  id: string;
+  path: string;
+  title: string;
+  workspacePath: string;
+  sessionId: string;
+  originalContent: string;
+  proposedContent: string;
+  summary?: string;
+  fullRewrite?: boolean;
+  revision?: number;
+  changes?: DraftChange[];
+}
+
+export interface DraftChange {
+  from: number;
+  to: number;
+  text: string;
+}
+
+export interface DraftReviewResult {
+  pending: PendingDraftEdit | null;
+  saved?: { file: MarkdownFile; content: string };
+}
+
+export type AgentEvent = { workspacePath?: string; sessionId?: string } & (
+  | { type: "response-start"; model: string; thinkingLevel: ThinkingLevel }
+  | { type: "thinking"; text: string }
   | { type: "text"; text: string }
   | { type: "tool-start"; toolName: string; toolCallId: string }
   | { type: "tool-end"; toolName: string; toolCallId: string; error?: string }
   | { type: "draft-created"; path: string }
+  | { type: "draft-updated"; path: string }
+  | { type: "draft-edit-proposed"; edit: PendingDraftEdit; autoApply?: boolean }
+  | { type: "session-titled"; workspacePath: string; sessionId: string; title: string }
   | { type: "error"; message: string }
-  | { type: "done" };
+  | { type: "done" });
 
 export interface AgentMessage {
   role: "user" | "assistant";
   text: string;
+  thinking?: string;
+  model?: string;
+  thinkingLevel?: ThinkingLevel;
 }
 
-export interface WritingAgentApi {
+export interface DraftOneApi {
   getWorkspace(): Promise<WorkspaceInfo | null>;
   chooseWorkspace(): Promise<WorkspaceInfo | null>;
   listMarkdown(): Promise<MarkdownFile[]>;
   searchMarkdown(query: string, collection: MarkdownFile["collection"]): Promise<MarkdownFile[]>;
   readMarkdown(path: string): Promise<string>;
   createDraft(title: string): Promise<MarkdownFile>;
+  createMarkdown(title: string, collection: MarkdownFile["collection"]): Promise<MarkdownFile>;
+  saveMarkdown(path: string, content: string, expectedContent?: string): Promise<MarkdownFile>;
+  moveMarkdown(path: string, collection: MarkdownFile["collection"]): Promise<MarkdownFile>;
   saveDraft(path: string, content: string, expectedContent?: string): Promise<void>;
   deleteMarkdown(path: string): Promise<void>;
   renameMarkdown(path: string, name: string): Promise<MarkdownFile>;
   publishDraft(path: string): Promise<MarkdownFile>;
-  getModelConfig(): Promise<ModelConfig>;
+  readImage(documentPath: string, imagePath: string): Promise<string>;
+  saveImage(dataBase64: string, mimeType: string, sourceRelativePath?: string): Promise<string>;
   getModelSummary(): Promise<ModelSummary>;
-  saveModelConfig(config: ModelConfig): Promise<void>;
-  setModel(model: string, sessionId: string | null): Promise<void>;
+  getAppSettings(): Promise<AppSettings>;
+  saveApiProfile(profile: SaveProfileInput): Promise<ApiProfileSummary>;
+  deleteApiProfile(profileId: string): Promise<AppSettings>;
+  setActiveProfile(profileId: string, model?: string, sessionId?: string | null): Promise<void>;
+  saveUiPreferences(ui: Partial<UiPreferences>): Promise<UiPreferences>;
+  testProfileConnection(input: Pick<SaveProfileInput, "id" | "baseUrl" | "model" | "apiKey">): Promise<string>;
+  setModel(model: string, sessionId: string | null, profileId?: string): Promise<void>;
   setThinkingLevel(level: ThinkingLevel): Promise<void>;
-  testModelConnection(): Promise<string>;
-  fetchModelIds(config: Pick<ModelConfig, "baseUrl" | "apiKey">): Promise<string[]>;
+  fetchModelIds(config: Pick<ModelConfig, "baseUrl" | "apiKey"> & { profileId?: string }): Promise<string[]>;
+  fetchModelCatalog(config: Pick<ModelConfig, "baseUrl" | "apiKey"> & { profileId?: string }): Promise<RemoteModel[]>;
+  getModelThinkingMaps(baseUrl: string, ids: string[]): Promise<RemoteModel[]>;
+  setWindowTheme(resolvedTheme: "dark" | "light"): Promise<void>;
   listSessions(): Promise<ChatSessionSummary[]>;
   createSession(): Promise<ChatSessionSummary>;
+  renameSession(sessionId: string, title: string): Promise<ChatSessionSummary>;
+  deleteSession(sessionId: string): Promise<void>;
   attachDraft(sessionId: string, path: string | null): Promise<void>;
+  listDraftEdits(): Promise<PendingDraftEdit[]>;
+  reviewDraftEdit(sessionId: string, editId: string, revision: number, index: number | null, accept: boolean, workspacePath?: string): Promise<DraftReviewResult>;
   getMessages(sessionId: string): Promise<AgentMessage[]>;
-  sendMessage(sessionId: string, text: string): Promise<void>;
-  stopAgent(): Promise<void>;
+  sendMessage(sessionId: string, text: string, selection?: DraftSelection, editMode?: DraftEditMode, draftPath?: string | null, workspacePath?: string): Promise<void>;
+  stopAgent(sessionId: string): Promise<void>;
   onAgentEvent(callback: (event: AgentEvent) => void): () => void;
   onWorkspaceChanged(callback: () => void): () => void;
 }
 
 declare global {
   interface Window {
-    writingAgent: WritingAgentApi;
+    draftOne: DraftOneApi;
   }
 }

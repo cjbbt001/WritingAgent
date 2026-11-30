@@ -4,15 +4,20 @@ import os from "node:os";
 import path from "node:path";
 
 const userData = await mkdtemp(path.join(os.tmpdir(), "writing-agent-settings-"));
-vi.mock("electron", () => ({ app: { getPath: () => userData } }));
+const trash = vi.hoisted(() => ({ item: vi.fn() }));
+vi.mock("electron", () => ({ app: { getPath: () => userData }, shell: { trashItem: trash.item } }));
 
-const { createDraft, deleteMarkdown, initializeWorkspace, listMarkdown, publishDraft, readMarkdown, renameMarkdown, saveDraft, searchLibrary, searchMarkdown } = await import("./workspace");
+const { createMarkdown, saveMarkdown, moveMarkdown, createDraft, deleteMarkdown, initializeWorkspace, publishDraft, readMarkdown, renameMarkdown, saveDraft, searchLibrary, searchMarkdown } = await import("./workspace");
 
 describe("Markdown workspace", () => {
   let root: string;
   let workspace: Awaited<ReturnType<typeof initializeWorkspace>>;
 
   beforeEach(async () => {
+    trash.item.mockImplementation(async (target: string) => {
+      const { rename } = await import("node:fs/promises");
+      await rename(target, path.join(userData, `trashed-${Date.now()}-${path.basename(target)}`));
+    });
     root = await mkdtemp(path.join(os.tmpdir(), "writing-agent-workspace-"));
     workspace = await initializeWorkspace(root);
     await writeFile(path.join(workspace.libraryPath, "architecture.md"), "# Civic space\n\nPublic space supports community life.", "utf8");
@@ -20,14 +25,14 @@ describe("Markdown workspace", () => {
 
   afterEach(async () => { await rm(root, { recursive: true, force: true }); });
 
-  it("searches materials and excludes drafts and published articles", async () => {
-    await mkdir(workspace.draftsPath, { recursive: true });
-    await mkdir(workspace.publishedPath, { recursive: true });
+  it("searches all Markdown collections and supports scoping to published articles", async () => {
+    await mkdir(path.join(workspace.publishedPath, "Essays"));
     await writeFile(path.join(workspace.draftsPath, "private.md"), "# Civic space draft\n\nCommunity life", "utf8");
-    await writeFile(path.join(workspace.publishedPath, "published.md"), "# Civic space published", "utf8");
+    await writeFile(path.join(workspace.publishedPath, "Essays", "published.md"), "# Civic space published\n\nCommunity life", "utf8");
     const results = await searchLibrary(workspace, "community");
-    expect(results.map((item) => item.path)).toEqual(["architecture.md"]);
-    expect((await listMarkdown(workspace)).map((file) => file.collection)).toContain("published");
+    expect(results.map((item) => item.path).sort()).toEqual(["architecture.md", "drafts/private.md", "published/Essays/published.md"]);
+    expect((await searchLibrary(workspace, "community", "published")).map((item) => item.path)).toEqual(["published/Essays/published.md"]);
+    expect((await searchLibrary(workspace, "published/Essays/published.md"))[0]?.path).toBe("published/Essays/published.md");
   });
 
   it("allows draft writes only under library/drafts", async () => {
@@ -36,6 +41,8 @@ describe("Markdown workspace", () => {
     expect(await readMarkdown(workspace, draft.path)).toContain("Updated");
     await expect(saveDraft(workspace, "architecture.md", "Overwritten")).rejects.toThrow(/only be saved/i);
     await expect(saveDraft(workspace, "../outside.md", "Overwritten")).rejects.toThrow(/outside the library/i);
+    const published = await createMarkdown(workspace, "Read only for agent", "published");
+    await expect(saveMarkdown(workspace, published.path, "Overwritten", undefined, "drafts")).rejects.toThrow(/only be saved/i);
     expect(await readFile(path.join(workspace.libraryPath, "architecture.md"), "utf8")).toContain("Public space");
   });
 
@@ -48,6 +55,7 @@ describe("Markdown workspace", () => {
 
   it("deletes only a Markdown file within the library", async () => {
     await deleteMarkdown(workspace, "architecture.md");
+    expect(trash.item).toHaveBeenCalledWith(path.join(workspace.libraryPath, "architecture.md"));
     await expect(readMarkdown(workspace, "architecture.md")).rejects.toThrow();
     await expect(deleteMarkdown(workspace, "../outside.md")).rejects.toThrow(/outside the library/i);
   });
@@ -56,7 +64,7 @@ describe("Markdown workspace", () => {
     await writeFile(path.join(workspace.libraryPath, "long-note.md"), `# Long note\n\n${"Introductory text. ".repeat(20)}\n\nDistinctive full-text needle.`, "utf8");
     const draft = await createDraft(workspace, "Searchable draft");
     await saveDraft(workspace, draft.path, "# Searchable draft\n\nDistinctive full-text needle.");
-    expect((await searchMarkdown(workspace, "distinctive full-text needle", "library")).map((file) => file.title)).toContain("Long note");
+    expect((await searchMarkdown(workspace, "distinctive full-text needle", "library")).map((file) => file.title)).toContain("long-note");
     expect((await searchMarkdown(workspace, "distinctive full-text needle", "drafts")).map((file) => file.title)).toContain("Searchable draft");
   });
 
@@ -71,17 +79,51 @@ describe("Markdown workspace", () => {
   it("renames a file without overwriting another note", async () => {
     const draft = await createDraft(workspace, "Rename me");
     const renamed = await renameMarkdown(workspace, draft.path, "New name");
-    expect(renamed.path).toBe("drafts/New-name.md");
+    expect(renamed.path).toBe("drafts/New name.md");
     await expect(readMarkdown(workspace, draft.path)).rejects.toThrow();
     const other = await createDraft(workspace, "Other");
     await expect(renameMarkdown(workspace, other.path, "New name")).rejects.toThrow(/already exists/i);
+  });
+
+  it("edits every collection and keeps title and filename synchronized without overwriting", async () => {
+    for (const collection of ["library", "drafts", "published"] as const) {
+      const file = await createMarkdown(workspace, "Original", collection);
+      const original = await readMarkdown(workspace, file.path);
+      const saved = await saveMarkdown(workspace, file.path, "# Revised title\n\nUpdated body.", original);
+      expect(saved.name).toBe("Revised title.md");
+      expect(saved.title).toBe("Revised title");
+      expect(await readMarkdown(workspace, saved.path)).toContain("Updated body.");
+      await expect(readMarkdown(workspace, file.path)).rejects.toThrow();
+      const other = await createMarkdown(workspace, "Other", collection);
+      await expect(saveMarkdown(workspace, other.path, "# Revised title\n\nOverwrite")).rejects.toThrow(/already exists/);
+      expect(await readMarkdown(workspace, saved.path)).toContain("Updated body.");
+      await expect(saveMarkdown(workspace, saved.path, "# Revised title\n\nConflict", "stale")).rejects.toThrow(/changed outside/);
+    }
+    await expect(saveMarkdown(workspace, "../outside.md", "text")).rejects.toThrow(/outside the library/);
+  });
+
+  it("moves notes between collections and keeps both files when names collide", async () => {
+    const draft = await createDraft(workspace, "Move me");
+    const published = await moveMarkdown(workspace, draft.path, "published");
+    expect(published.collection).toBe("published");
+    const duplicate = await createDraft(workspace, "Move me");
+    const moved = await moveMarkdown(workspace, duplicate.path, "published");
+    expect(moved.name).toBe("Move me-2.md");
+    expect(await readMarkdown(workspace, published.path)).toContain("Move me");
+    expect((await moveMarkdown(workspace, moved.path, "library")).collection).toBe("library");
+  });
+
+  it("leaves a file intact if the system recycle bin operation fails", async () => {
+    trash.item.mockRejectedValueOnce(new Error("Recycle bin unavailable"));
+    await expect(deleteMarkdown(workspace, "architecture.md")).rejects.toThrow(/Recycle bin/);
+    expect(await readMarkdown(workspace, "architecture.md")).toContain("Public space");
   });
 
   it("rejects a linked drafts directory before creating files", async () => {
     await rm(workspace.draftsPath, { recursive: true });
     await symlink(workspace.publishedPath, workspace.draftsPath, "junction");
     await expect(createDraft(workspace, "Must not publish")).rejects.toThrow(/real directory/i);
-    await expect(readFile(path.join(workspace.publishedPath, "Must-not-publish.md"), "utf8")).rejects.toThrow();
+    await expect(readFile(path.join(workspace.publishedPath, "Must not publish.md"), "utf8")).rejects.toThrow();
   });
 });
 
