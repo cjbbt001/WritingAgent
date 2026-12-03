@@ -2,6 +2,7 @@ import { diffChars } from "diff";
 import { DOMSerializer, type Node } from "@milkdown/kit/prose/model";
 import { Decoration, DecorationSet } from "@milkdown/kit/prose/view";
 import { draftChanges } from "../shared/draft-changes";
+import { parseFrontmatter } from "../shared/frontmatter";
 import type { PendingDraftEdit } from "../shared/types";
 
 export interface InlineReview {
@@ -15,7 +16,11 @@ export interface InlineReview {
 }
 
 export function reviewDecorations(doc: Node, review: InlineReview, parse: (markdown: string) => Node | null): DecorationSet {
-  const source = review.edit.originalContent;
+  const parsedOriginal = parseFrontmatter(review.edit.originalContent);
+  const fmOffset = parsedOriginal.rawFrontmatter
+    ? review.edit.originalContent.length - parsedOriginal.body.length
+    : 0;
+  const source = parsedOriginal.body;
   const blocks: { from: number; to: number; start: number; end: number }[] = [];
   let visible = "";
   doc.forEach((block, offset) => {
@@ -39,7 +44,12 @@ export function reviewDecorations(doc: Node, review: InlineReview, parse: (markd
   const serializer = DOMSerializer.fromSchema(doc.type.schema);
   const decorations: Decoration[] = [];
   const changes = draftChanges(review.edit);
-  for (const [index, change] of changes.entries()) {
+  for (const [index, rawChange] of changes.entries()) {
+    const change = {
+      from: Math.max(0, rawChange.from - fmOffset),
+      to: Math.max(0, rawChange.to - fmOffset),
+      text: rawChange.text,
+    };
     const group = String(index);
     const whole = change.from === 0 && change.to === source.length;
     const intersecting = ranges.filter(({ from, to }) => from < change.to && to > change.from);

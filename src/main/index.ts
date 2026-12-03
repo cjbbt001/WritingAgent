@@ -1,9 +1,9 @@
 import { app, BrowserWindow, dialog, ipcMain, nativeTheme } from "electron";
-import { watch } from "node:fs";
+import { promises as fs, watch } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import type { DraftEditMode, DraftSelection, WorkspaceInfo } from "../shared/types";
-import { createDraft, createMarkdown, saveMarkdown, moveMarkdown, deleteMarkdown, getWorkspace, initializeWorkspace, listMarkdown, publishDraft, readImageAsset, readMarkdown, renameMarkdown, saveDraft, saveImageAsset, searchMarkdown } from "./workspace";
+import type { DocumentMeta, DraftEditMode, DraftSelection, WorkspaceInfo } from "../shared/types";
+import { createDraft, createMarkdown, saveMarkdown, moveMarkdown, deleteMarkdown, getWorkspace, initializeWorkspace, listMarkdown, publishDraft, quickCapture, readImageAsset, readMarkdown, renameMarkdown, saveDraft, saveImageAsset, searchMarkdown, updateDocumentMeta } from "./workspace";
 import { deleteApiProfile, fetchModelCatalog, fetchModelIds, getAppSettings, getModelSummary, getModelThinkingMaps, getUiPreferences, saveApiProfile, saveUiPreferences, setThinkingLevel, testProfileConnection } from "./settings";
 import { DraftOneAgent } from "./agent";
 
@@ -39,11 +39,11 @@ function watchWorkspace(workspace: WorkspaceInfo | null) {
 function applyWindowTheme(resolvedTheme: "dark" | "light") {
   if (!mainWindow || mainWindow.isDestroyed()) return;
   const isLight = resolvedTheme === "light";
-  mainWindow.setBackgroundColor(isLight ? "#f8f8f7" : "#181818");
+  mainWindow.setBackgroundColor(isLight ? "#f2f2f4" : "#141416");
   try {
     mainWindow.setTitleBarOverlay({
-      color: isLight ? "#f8f8f7" : "#181818",
-      symbolColor: isLight ? "#4b4b4b" : "#b6b6b6",
+      color: isLight ? "#f2f2f4" : "#141416",
+      symbolColor: isLight ? "#6e6e73" : "#8e8e93",
       height: 38,
     });
   } catch { /* Unsupported on some platforms. */ }
@@ -58,13 +58,13 @@ function createWindow(initialTheme: "dark" | "light" = "dark") {
     height: 940,
     minWidth: 1060,
     minHeight: 700,
-    backgroundColor: isLight ? "#f8f8f7" : "#181818",
+    backgroundColor: isLight ? "#f2f2f4" : "#141416",
     title: "Draft One",
     icon: app.isPackaged
       ? path.join(process.resourcesPath, "icon.png")
       : path.join(app.getAppPath(), "resources/icon.png"),
     titleBarStyle: "hidden",
-    titleBarOverlay: { color: isLight ? "#f8f8f7" : "#181818", symbolColor: isLight ? "#4b4b4b" : "#b6b6b6", height: 38 },
+    titleBarOverlay: { color: isLight ? "#f2f2f4" : "#141416", symbolColor: isLight ? "#6e6e73" : "#8e8e93", height: 38 },
     webPreferences: {
       preload: path.join(currentDirectory, "../preload/index.cjs"),
       contextIsolation: true,
@@ -103,6 +103,24 @@ function registerIpc() {
   ipcMain.handle("library:search", async (_event, query: string, collection: "library" | "drafts" | "published") => searchMarkdown(await requireWorkspace(), query, collection));
   ipcMain.handle("library:read", async (_event, filePath: string) => readMarkdown(await requireWorkspace(), filePath));
   ipcMain.handle("library:create", async (_event, title: string, collection) => createMarkdown(await requireWorkspace(), title, collection));
+  ipcMain.handle("library:quick-capture", async (_event, text: string, tags?: string[]) => quickCapture(await requireWorkspace(), text, tags));
+  ipcMain.handle("library:update-meta", async (_event, filePath: string, patch: Partial<DocumentMeta>) => {
+    const workspace = await requireWorkspace();
+    return writeMarkdownInOrder(() => updateDocumentMeta(workspace, filePath, patch));
+  });
+  ipcMain.handle("export:save-file", async (_event, defaultName: string, content: string, format: "md" | "html") => {
+    const ext = format === "html" ? "html" : "md";
+    const safeName = (defaultName || "draft").replace(/[\\/:*?"<>|]/g, " ").trim() || "draft";
+    const result = await dialog.showSaveDialog(mainWindow!, {
+      defaultPath: `${safeName}.${ext}`,
+      filters: format === "html"
+        ? [{ name: "HTML", extensions: ["html"] }]
+        : [{ name: "Markdown", extensions: ["md"] }],
+    });
+    if (result.canceled || !result.filePath) return null;
+    await fs.writeFile(result.filePath, content, "utf8");
+    return result.filePath;
+  });
   ipcMain.handle("library:save", async (_event, filePath: string, content: string, expectedContent?: string) => {
     const workspace = await requireWorkspace();
     return writeMarkdownInOrder(async () => {
@@ -166,8 +184,8 @@ function registerIpc() {
   ipcMain.handle("session:review-draft-edit", (_event, sessionId: string, editId: string, revision: number, index: number | null, accept: boolean, workspacePath?: string) =>
     writeMarkdownInOrder(() => agent.reviewDraftEdit(sessionId, editId, revision, index, accept, workspacePath)));
   ipcMain.handle("session:messages", (_event, sessionId: string) => agent.getMessages(sessionId));
-  ipcMain.handle("agent:send", (_event, sessionId: string, text: string, selection?: DraftSelection, editMode?: DraftEditMode, draftPath?: string | null, workspacePath?: string) =>
-    agent.send(sessionId, text, selection, editMode, draftPath, workspacePath));
+  ipcMain.handle("agent:send", (_event, sessionId: string, text: string, selection?: DraftSelection, editMode?: DraftEditMode, draftPath?: string | null, workspacePath?: string, pinnedPaths?: string[]) =>
+    agent.send(sessionId, text, selection, editMode, draftPath, workspacePath, pinnedPaths));
   ipcMain.handle("agent:stop", (_event, sessionId: string) => agent.stop(sessionId));
 }
 

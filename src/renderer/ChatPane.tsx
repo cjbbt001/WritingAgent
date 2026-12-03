@@ -1,8 +1,17 @@
-import { PanelRightClose, Paperclip, PenLine, Send, Square } from "lucide-react";
-import type { AgentMessage, ChatSessionSummary, DraftEditMode, MarkdownFile, ModelSummary, ThinkingLevel } from "../shared/types";
+import { AtSign, PanelRightClose, Paperclip, PenLine, Send, Square } from "lucide-react";
+import type {
+  AgentMessage,
+  ChatSessionSummary,
+  DraftEditMode,
+  MarkdownFile,
+  ModelSummary,
+  ThinkingLevel,
+  WritingStyle,
+} from "../shared/types";
 import { useLanguage } from "./i18n";
 import { useId, useState, type RefObject } from "react";
 import ReactMarkdown from "react-markdown";
+
 export const thinkingLabels: Record<ThinkingLevel, string> = {
   off: "Off",
   minimal: "Minimal",
@@ -38,7 +47,14 @@ interface Props {
   error: string;
   endOfChat: RefObject<HTMLDivElement | null>;
   activeDraft: MarkdownFile | null;
-  draftText: string;
+  allFiles: MarkdownFile[];
+  pinnedFiles: MarkdownFile[];
+  onPinFile: (path: string) => void;
+  onUnpinFile: (path: string) => void;
+  styles: WritingStyle[];
+  activeStyleId: string | null;
+  onChangeStyle: (styleId: string | null) => void;
+  onOpenStyles: () => void;
   selectionReference: { text: string } | null;
   composerInput: RefObject<HTMLTextAreaElement | null>;
   input: string;
@@ -75,7 +91,14 @@ export function ChatPane({
   error,
   endOfChat,
   activeDraft,
-  draftText,
+  allFiles,
+  pinnedFiles,
+  onPinFile,
+  onUnpinFile,
+  styles,
+  activeStyleId,
+  onChangeStyle,
+  onOpenStyles,
   selectionReference,
   composerInput,
   input,
@@ -94,26 +117,39 @@ export function ChatPane({
 }: Props) {
   const t = useLanguage();
   const commandList = useId();
+  const mentionList = useId();
   const [commandIndex, setCommandIndex] = useState(0);
+  const [mentionIndex, setMentionIndex] = useState(0);
   const [commandStatus, setCommandStatus] = useState("");
   const [dismissedCommand, setDismissedCommand] = useState("");
+  const [dismissedMention, setDismissedMention] = useState("");
   const [command, ...queryParts] = input.trimStart().split(/[ \t]+/);
   const query = queryParts.join(" ").trim();
-  const levels = modelSummary?.thinkingLevels ?? ["off"] as const;
+  const levels = modelSummary?.thinkingLevels ?? (["off"] as const);
   const lastReply = turns.filter((turn) => turn.role === "assistant" && turn.text).at(-1)?.text;
   const sessionTitle = (item: ChatSessionSummary) => t(item.title.split("\n\n<writing-context>")[0] || "New session");
+  const activeStyle = styles.find((item) => item.id === activeStyleId) ?? null;
+
   const commands = [
     { key: "/new", detail: t("New session"), run: createSession },
     { key: "/model", detail: t("Switch model"), run: () => openChoices("/model") },
     { key: "/thinking", detail: t("Thinking strength"), run: () => openChoices("/thinking") },
     { key: "/resume", detail: t("Open a session"), run: () => openChoices("/resume") },
     ...(session ? [{ key: "/name", detail: t("Rename session"), run: () => renameSession(query) }] : []),
-    ...(lastReply ? [{ key: "/copy", detail: t("Copy last reply"), run: () => {
-      void navigator.clipboard.writeText(lastReply).then(
-        () => setCommandStatus(t("Reply copied")),
-        () => setCommandStatus(t("Could not copy reply")),
-      );
-    } }] : []),
+    ...(lastReply
+      ? [
+          {
+            key: "/copy",
+            detail: t("Copy last reply"),
+            run: () => {
+              void navigator.clipboard.writeText(lastReply).then(
+                () => setCommandStatus(t("Reply copied")),
+                () => setCommandStatus(t("Could not copy reply")),
+              );
+            },
+          },
+        ]
+      : []),
     { key: "/settings", detail: t("Settings"), run: openGeneralSettings },
   ];
 
@@ -141,23 +177,52 @@ export function ChatPane({
         run: () => setThinking(level),
       }));
     } else if (command === "/resume") {
-      choices = sessions.filter((item) => item.id !== session?.id).map((item) => ({
-        key: sessionTitle(item),
-        detail: new Date(item.updatedAt).toLocaleDateString(),
-        run: () => resumeSession(item),
-      }));
+      choices = sessions
+        .filter((item) => item.id !== session?.id)
+        .map((item) => ({
+          key: sessionTitle(item),
+          detail: new Date(item.updatedAt).toLocaleDateString(),
+          run: () => resumeSession(item),
+        }));
     } else {
       choices = choices.filter((item) => item.key === command && (!query || command === "/name"));
     }
     if (command !== "/name") {
-      choices = choices.filter((item) => (item.key + " " + item.detail).toLocaleLowerCase().includes(query.toLocaleLowerCase()) ||
-        (item.detail + "/" + item.key).toLocaleLowerCase().includes(query.toLocaleLowerCase()));
+      choices = choices.filter(
+        (item) =>
+          (item.key + " " + item.detail).toLocaleLowerCase().includes(query.toLocaleLowerCase()) ||
+          (item.detail + "/" + item.key).toLocaleLowerCase().includes(query.toLocaleLowerCase()),
+      );
     }
   }
   const choosing = !running && !switchingModel && command.startsWith("/") && !input.includes("\n");
   const choiceMode = queryParts.length > 0 && ["/model", "/thinking", "/resume"].includes(command);
   const showCommands = choosing && dismissedCommand !== input && (choices.length > 0 || choiceMode);
   const selectedIndex = Math.min(commandIndex, choices.length - 1);
+
+  // @ mention reference picker
+  const mentionMatch = !choosing && !running ? input.match(/(?:^|\s)@([^\s@]*)$/) : null;
+  const mentionQuery = mentionMatch ? mentionMatch[1].toLocaleLowerCase() : "";
+  const pinnedSet = new Set(pinnedFiles.map((file) => file.path));
+  const mentionCandidates = mentionMatch
+    ? allFiles
+        .filter((file) => file.path !== activeDraft?.path && !pinnedSet.has(file.path))
+        .filter((file) =>
+          !mentionQuery ||
+          `${file.title} ${file.path} ${(file.tags || []).join(" ")}`.toLocaleLowerCase().includes(mentionQuery),
+        )
+        .slice(0, 8)
+    : [];
+  const showMentions = Boolean(mentionMatch) && dismissedMention !== input && mentionCandidates.length > 0;
+  const selectedMentionIndex = Math.min(mentionIndex, Math.max(0, mentionCandidates.length - 1));
+
+  function pickMention(file: MarkdownFile) {
+    onPinFile(file.path);
+    setInput(input.replace(/(?:^|\s)@([^\s@]*)$/, (match) => (match.startsWith(" ") ? " " : "")).trimStart());
+    setMentionIndex(0);
+    setDismissedMention("");
+    composerInput.current?.focus();
+  }
 
   function runCommand(item: (typeof commands)[number]) {
     setInput("");
@@ -167,6 +232,10 @@ export function ChatPane({
   }
 
   function submit() {
+    if (showMentions && mentionCandidates[selectedMentionIndex]) {
+      pickMention(mentionCandidates[selectedMentionIndex]);
+      return;
+    }
     const selected = showCommands ? choices[selectedIndex] : choices.find((item) => !choiceMode && item.key === command);
     if (choosing && selected) runCommand(selected);
     else if (!choiceMode) send();
@@ -175,31 +244,28 @@ export function ChatPane({
   return (
     <section className="chat-pane" hidden={!showAgent} aria-label={t("Draft One conversation")}>
       <header className="pane-header agent-pane-header">
-        <div className="pane-title" onContextMenu={(event) => {
-          if (!session) return;
-          event.preventDefault();
-          openSessionMenu(event.clientX, event.clientY, session);
-        }}>
+        <div
+          className="pane-title"
+          onContextMenu={(event) => {
+            if (!session) return;
+            event.preventDefault();
+            openSessionMenu(event.clientX, event.clientY, session);
+          }}
+        >
           <span>{session ? sessionTitle(session) : t("Agent")}</span>
         </div>
         <button className="icon-button" aria-label={t("Hide Agent")} title={t("Hide Agent")} onClick={hideAgent}>
-          <PanelRightClose size={17} />
+          <PanelRightClose size={16} />
         </button>
       </header>
+
       <div className="conversation-scroll">
         {!turns.length && !running ? (
           <div className="conversation-empty">
             <span className="empty-glyph">
-              <PenLine size={19} />
+              <PenLine size={17} />
             </span>
             <h1>{t("What are you working on?")}</h1>
-            <p>{t("Ask about an idea, or have the agent find material from your library.")}</p>
-            <div className="prompt-suggestions">
-              <button onClick={() => setInput(t("Search my library for notes related to "))}>
-                {t("Search the library")}
-              </button>
-              <button onClick={() => setInput(t("Help me outline a draft about "))}>{t("Shape an outline")}</button>
-            </div>
           </div>
         ) : (
           <div className="turn-list">
@@ -264,14 +330,29 @@ export function ChatPane({
           </div>
         )}
       </div>
+
       <div className="composer-wrap">
         {activeDraft && (
-          <div className="draft-context" title={t("The current file is included with your next message")}>
-            <Paperclip size={14} />
+          <div className="draft-context">
+            <Paperclip size={13} />
             <span>{activeDraft.name}</span>
-            {draftText.length > 12000 && (
-              <small>{t("Long draft context is shortened. The agent can read the full draft.")}</small>
-            )}
+          </div>
+        )}
+        {pinnedFiles.length > 0 && (
+          <div className="pinned-context-row" aria-label={t("Reference materials")}>
+            {pinnedFiles.map((file) => (
+              <span key={file.path} className="pinned-context-pill">
+                <AtSign size={11} />
+                <span>{file.title}</span>
+                <button
+                  type="button"
+                  aria-label={`${t("Remove reference")} ${file.title}`}
+                  onClick={() => onUnpinFile(file.path)}
+                >
+                  ×
+                </button>
+              </span>
+            ))}
           </div>
         )}
         {selectionReference && (
@@ -289,6 +370,7 @@ export function ChatPane({
             </button>
           </div>
         )}
+
         <div className="composer">
           {showCommands && (
             <div className="composer-commands" id={commandList} role="listbox" aria-label={t("Slash commands")}>
@@ -311,15 +393,44 @@ export function ChatPane({
               {!choices.length && <div className="list-empty">{t("No matching options")}</div>}
             </div>
           )}
+          {showMentions && (
+            <div className="composer-commands" id={mentionList} role="listbox" aria-label={t("Reference materials")}>
+              {mentionCandidates.map((file, index) => (
+                <button
+                  key={file.path}
+                  id={mentionList + "-" + index}
+                  type="button"
+                  role="option"
+                  aria-selected={index === selectedMentionIndex}
+                  tabIndex={-1}
+                  onMouseEnter={() => setMentionIndex(index)}
+                  onMouseDown={(event) => event.preventDefault()}
+                  onClick={() => pickMention(file)}
+                >
+                  <code>@{file.title}</code>
+                  <span>{file.path}</span>
+                </button>
+              ))}
+            </div>
+          )}
+
           <textarea
             ref={composerInput}
             rows={1}
             value={input}
-            aria-controls={showCommands ? commandList : undefined}
-            aria-activedescendant={showCommands && selectedIndex >= 0 ? commandList + "-" + selectedIndex : undefined}
+            aria-controls={showCommands ? commandList : showMentions ? mentionList : undefined}
+            aria-activedescendant={
+              showCommands && selectedIndex >= 0
+                ? commandList + "-" + selectedIndex
+                : showMentions && selectedMentionIndex >= 0
+                  ? mentionList + "-" + selectedMentionIndex
+                  : undefined
+            }
             onChange={(event) => {
               setDismissedCommand("");
+              setDismissedMention("");
               setCommandIndex(0);
+              setMentionIndex(0);
               setCommandStatus("");
               setInput(event.target.value);
               event.currentTarget.style.height = "auto";
@@ -327,10 +438,19 @@ export function ChatPane({
             }}
             onKeyDown={(event) => {
               if (event.nativeEvent.isComposing || event.keyCode === 229) return;
-              if (event.key === "Escape" && showCommands) {
+              if (event.key === "Escape" && (showCommands || showMentions)) {
                 event.preventDefault();
                 event.stopPropagation();
-                setDismissedCommand(input);
+                if (showCommands) setDismissedCommand(input);
+                if (showMentions) setDismissedMention(input);
+              }
+              if (showMentions && mentionCandidates.length && (event.key === "ArrowDown" || event.key === "ArrowUp")) {
+                event.preventDefault();
+                const step = event.key === "ArrowDown" ? 1 : -1;
+                const next = (selectedMentionIndex + step + mentionCandidates.length) % mentionCandidates.length;
+                setMentionIndex(next);
+                document.getElementById(mentionList + "-" + next)?.scrollIntoView({ block: "nearest" });
+                return;
               }
               if (showCommands && choices.length && (event.key === "ArrowDown" || event.key === "ArrowUp")) {
                 event.preventDefault();
@@ -347,9 +467,36 @@ export function ChatPane({
             placeholder={t("Message Draft One")}
             aria-label={t("Message Draft One")}
           />
-          {commandStatus && <div className="composer-hint" role="status">{commandStatus}</div>}
+          {commandStatus && (
+            <div className="composer-hint" role="status">
+              {commandStatus}
+            </div>
+          )}
           <div className="composer-footer">
             <div className="composer-controls">
+              <label className="composer-select-wrap style-control" title={t("Writing styles")}>
+                <span aria-hidden="true">{activeStyle ? activeStyle.name : t("Default style")}</span>
+                <select
+                  className="composer-select style-select"
+                  aria-label={t("Writing styles")}
+                  value={activeStyleId ?? ""}
+                  onChange={(event) => {
+                    if (event.target.value === "__manage__") {
+                      onOpenStyles();
+                      return;
+                    }
+                    onChangeStyle(event.target.value || null);
+                  }}
+                >
+                  <option value="">{t("Default style")}</option>
+                  {styles.map((style) => (
+                    <option key={style.id} value={style.id}>
+                      {style.name}
+                    </option>
+                  ))}
+                  <option value="__manage__">{t("Manage styles…")}</option>
+                </select>
+              </label>
               <label className="composer-select-wrap model-control" title={modelSummary?.activeProfileName}>
                 <span aria-hidden="true">{modelSummary?.model || "deepseek-flash"}</span>
                 <select
@@ -387,13 +534,21 @@ export function ChatPane({
                   value={modelSummary?.thinkingLevel || "off"}
                   onChange={(event) => void setThinking(event.target.value as ThinkingLevel)}
                 >
-                  {levels.map((level) => <option key={level} value={level}>{t(thinkingLabels[level])}</option>)}
+                  {levels.map((level) => (
+                    <option key={level} value={level}>
+                      {t(thinkingLabels[level])}
+                    </option>
+                  ))}
                 </select>
               </label>
               <label className="composer-select-wrap edit-mode-control" title={t("Draft edit mode")}>
                 <span aria-hidden="true">{t(draftEditMode === "auto" ? "Auto-write" : "Review")}</span>
-                <select className="composer-select edit-mode-select" aria-label={t("Draft edit mode")} value={draftEditMode}
-                  onChange={(event) => setDraftEditMode(event.target.value as DraftEditMode)}>
+                <select
+                  className="composer-select edit-mode-select"
+                  aria-label={t("Draft edit mode")}
+                  value={draftEditMode}
+                  onChange={(event) => setDraftEditMode(event.target.value as DraftEditMode)}
+                >
                   <option value="review">{t("Review")}</option>
                   <option value="auto">{t("Auto-write")}</option>
                 </select>
@@ -404,9 +559,11 @@ export function ChatPane({
                 <button
                   className="send-button stop"
                   title={t("Stop response")}
-                  onClick={() => { if (session) void window.draftOne.stopAgent(session.id); }}
+                  onClick={() => {
+                    if (session) void window.draftOne.stopAgent(session.id);
+                  }}
                 >
-                  <Square size={14} fill="currentColor" />
+                  <Square size={13} fill="currentColor" />
                 </button>
               ) : (
                 <button
@@ -415,7 +572,7 @@ export function ChatPane({
                   disabled={!input.trim() || (choiceMode && (!showCommands || !choices.length))}
                   onClick={submit}
                 >
-                  <Send size={16} />
+                  <Send size={14} />
                 </button>
               )}
             </div>

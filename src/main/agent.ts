@@ -7,10 +7,11 @@ import { createAgentSession, DefaultResourceLoader, defineTool, ModelRuntime, Se
 import type { Model, TextContent, ThinkingContent } from "@earendil-works/pi-ai";
 import type { AgentEvent, AgentMessage, ChatSessionSummary, DraftEditMode, DraftReviewResult, DraftSelection, ModelConfig, PendingDraftEdit, ThinkingLevel, UiPreferences, WorkspaceInfo } from "../shared/types";
 import { applyDraftChanges, draftChanges } from "../shared/draft-changes";
-import { listMarkdown, readMarkdown, searchLibrary, saveDraft, saveMarkdown, createDraft, getDraftContext } from "./workspace";
+import { listMarkdown, readMarkdown, searchLibrary, saveDraft, saveMarkdown, createDraft, getDraftContext, getPinnedMaterialsContext } from "./workspace";
+import { combineFrontmatter, parseFrontmatter, stripFrontmatter } from "../shared/frontmatter";
 import { builtinModel, isLocalEndpoint } from "./model-catalog";
 import * as settingsStore from "./settings";
-import { buildWritingSystemPrompt } from "./writing-prompt";
+import { buildWritingSystemPrompt, type StylePromptContext } from "./writing-prompt";
 
 interface SessionMetadata {
   id: string;
@@ -53,11 +54,32 @@ function visibleUserText(content: unknown): string {
 }
 
 function markdownTitle(content: string): string {
-  return content.match(/^#\s+(.+)$/m)?.[1]?.trim() || "Untitled";
+  return stripFrontmatter(content).match(/^#\s+(.+)$/m)?.[1]?.trim() || "Untitled";
 }
 
-function modelSignature(config: ModelConfig, customInstructions = ""): string {
-  return createHash("sha256").update(JSON.stringify([config.profileId, config.provider, config.baseUrl, config.model, config.apiKey, config.supportsReasoning, config.thinkingLevelMap, customInstructions])).digest("hex");
+function modelSignature(config: ModelConfig, customInstructions = "", styleKey = ""): string {
+  return createHash("sha256").update(JSON.stringify([config.profileId, config.provider, config.baseUrl, config.model, config.apiKey, config.supportsReasoning, config.thinkingLevelMap, customInstructions, styleKey])).digest("hex");
+}
+
+async function resolveStyleContext(workspace: WorkspaceInfo, ui: Partial<UiPreferences>): Promise<StylePromptContext | null> {
+  if (!ui.activeStyleId || !Array.isArray(ui.styles)) return null;
+  const style = ui.styles.find((item) => item.id === ui.activeStyleId);
+  if (!style) return null;
+  const samples: Array<{ path: string; title: string; excerpt: string }> = [];
+  if (style.referencePaths?.length) {
+    const files = await listMarkdown(workspace).catch(() => []);
+    for (const refPath of style.referencePaths.slice(0, 3)) {
+      const file = files.find((item) => item.path === refPath);
+      if (!file) continue;
+      try {
+        const body = stripFrontmatter(await readMarkdown(workspace, file.path)).trim();
+        if (body) samples.push({ path: file.path, title: file.title, excerpt: body.slice(0, 1200) });
+      } catch {
+        // Ignore missing sample files
+      }
+    }
+  }
+  return { style, ...(samples.length ? { samples } : {}) };
 }
 
 async function readUiSafe(): Promise<Partial<UiPreferences>> {
@@ -251,7 +273,12 @@ export class DraftOneAgent {
           if (!existing) throw new Error("The requested file is not a draft.");
           const currentContent = await this.turnDraftContent(workspace, sessionId, targetPath);
           const pending = this.runs.get(sessionId)?.edits.get(targetPath);
-          const proposal = { id: pending?.id || randomUUID(), workspacePath: workspace.path, sessionId, path: targetPath, title: existing.title, originalContent: pending?.originalContent ?? currentContent, proposedContent: content, fullRewrite: true, summary: "Rewrite draft: " + markdownTitle(content) };
+          const originalDoc = pending?.originalContent ?? currentContent;
+          const existingFrontmatter = parseFrontmatter(originalDoc).rawFrontmatter;
+          const proposedContent = existingFrontmatter && !parseFrontmatter(content).rawFrontmatter
+            ? combineFrontmatter(existingFrontmatter, content)
+            : content;
+          const proposal = { id: pending?.id || randomUUID(), workspacePath: workspace.path, sessionId, path: targetPath, title: existing.title, originalContent: originalDoc, proposedContent, fullRewrite: true, summary: "Rewrite draft: " + markdownTitle(proposedContent) };
           this.runs.get(sessionId)?.edits.set(targetPath, proposal);
           return { content: [{ type: "text" as const, text: "Rewrite prepared. The editor handles applying it after this response according to the selected edit mode." }], details: {} };
         }
@@ -274,7 +301,7 @@ export class DraftOneAgent {
     return [searchTool, readTool, readDraftTool, editTool, writeTool];
   }
 
-  private async createRecord(workspace: WorkspaceInfo, metadata: SessionMetadata, manager: SessionManager, emit: (event: AgentEvent) => void, config: ModelConfig, customInstructions?: string): Promise<SessionRecord> {
+  private async createRecord(workspace: WorkspaceInfo, metadata: SessionMetadata, manager: SessionManager, emit: (event: AgentEvent) => void, config: ModelConfig, customInstructions?: string, styleContext?: StylePromptContext | null): Promise<SessionRecord> {
     if (!config.apiKey && !isLocalEndpoint(new URL(config.baseUrl))) throw new Error("Add an API key in model settings before starting a writing session.");
     const { runtime, model } = await this.createRuntime(config);
     const tools = await this.makeTools(workspace, metadata.id, emit);
@@ -287,7 +314,7 @@ export class DraftOneAgent {
       noPromptTemplates: true,
       noThemes: true,
       noContextFiles: true,
-      systemPrompt: buildWritingSystemPrompt(config, customInstructions),
+      systemPrompt: buildWritingSystemPrompt(config, customInstructions, styleContext),
       appendSystemPrompt: [],
     });
     await resourceLoader.reload();
@@ -303,7 +330,8 @@ export class DraftOneAgent {
       tools: tools.map((tool) => tool.name),
       customTools: tools,
     });
-    const record: SessionRecord = { manager, session, metadata, configSignature: modelSignature(config, customInstructions) };
+    const styleKey = styleContext ? JSON.stringify(styleContext) : "";
+    const record: SessionRecord = { manager, session, metadata, configSignature: modelSignature(config, customInstructions, styleKey) };
     session.subscribe((event) => {
       const toolEvent = event as { type: string; toolCallId?: string; toolName?: string; isError?: boolean; result?: { content?: Array<{ type: string; text?: string }> } };
       if (event.type === "message_update" && event.assistantMessageEvent.type === "text_delta") {
@@ -552,7 +580,7 @@ export class DraftOneAgent {
     }
   }
 
-  async send(sessionId: string, text: string, selection?: DraftSelection, editMode: DraftEditMode = "review", draftPath?: string | null, workspacePath?: string): Promise<void> {
+  async send(sessionId: string, text: string, selection?: DraftSelection, editMode: DraftEditMode = "review", draftPath?: string | null, workspacePath?: string, pinnedPaths?: string[]): Promise<void> {
     if (this.runs.has(sessionId) || this.deleting.has(sessionId)) throw new Error("This session is already running.");
     let finish!: () => void;
     const finished = new Promise<void>((resolve) => { finish = resolve; });
@@ -573,13 +601,15 @@ export class DraftOneAgent {
         }
         const config = await settingsStore.getModelConfig();
         const ui = await readUiSafe();
+        const styleContext = await resolveStyleContext(workspace, ui);
+        const styleKey = styleContext ? JSON.stringify(styleContext) : "";
         const firstTurn = !record.manager.buildSessionContext().messages.some((message) => message.role === "user");
-        if (record.session && record.configSignature !== modelSignature(config, ui.customInstructions)) {
+        if (record.session && record.configSignature !== modelSignature(config, ui.customInstructions, styleKey)) {
           await record.session.dispose();
           record.session = undefined;
         }
         if (!record.session) {
-          record = await this.createRecord(workspace, record.metadata, record.manager, emit, config, ui.customInstructions);
+          record = await this.createRecord(workspace, record.metadata, record.manager, emit, config, ui.customInstructions, styleContext);
           this.records.set(sessionId, record);
         }
         if (run.cancelled) return;
@@ -590,8 +620,10 @@ export class DraftOneAgent {
         emit({ type: "response-start", ...identity });
         const selectionContext = selection ? "\n\nSelected passage and surrounding text: " + JSON.stringify(selection) : "";
         const draftContext = run.draftPath ? await getDraftContext(workspace, run.draftPath, run.original) : "";
-        const prompt = draftContext
-          ? `${text}\n\n<writing-context>\n${draftContext}${selectionContext}\n</writing-context>`
+        const pinnedContext = pinnedPaths?.length ? await getPinnedMaterialsContext(workspace, pinnedPaths) : "";
+        const contextBlocks = [draftContext, pinnedContext].filter(Boolean).join("\n\n");
+        const prompt = contextBlocks
+          ? `${text}\n\n<writing-context>\n${contextBlocks}${selectionContext}\n</writing-context>`
           : text;
         if (run.cancelled) return;
         await run.session.prompt(prompt, { source: "interactive", expandPromptTemplates: false });

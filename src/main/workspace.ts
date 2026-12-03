@@ -1,7 +1,8 @@
 import { app, shell } from "electron";
 import { promises as fs } from "node:fs";
 import path from "node:path";
-import type { MarkdownFile, WorkspaceInfo } from "../shared/types";
+import type { DocumentMeta, MarkdownFile, WorkspaceInfo } from "../shared/types";
+import { countDocumentWords, normalizeTags, parseFrontmatter, serializeFrontmatter, stripFrontmatter, withFrontmatter } from "../shared/frontmatter";
 
 const workspaceStatePath = () => path.join(app.getPath("userData"), "workspace.json");
 
@@ -80,12 +81,26 @@ async function walkMarkdown(root: string, base = root): Promise<MarkdownFile[]> 
       files.push(...await walkMarkdown(absolute, base));
     } else if (entry.isFile() && entry.name.toLowerCase().endsWith(".md")) {
       const [content, stat] = await Promise.all([fs.readFile(absolute, "utf8"), fs.stat(absolute)]);
+      const parsed = parseFrontmatter(content);
       const title = path.basename(entry.name, path.extname(entry.name));
-      const excerpt = content.replace(/^---\s*$[\s\S]*?^---\s*$\n?/m, "").replace(/^#+\s+/gm, "").replace(/[`*_\[\]()!>]/g, "").replace(/\s+/g, " ").trim().slice(0, 180);
+      const excerpt = parsed.body.replace(/^#+\s+/gm, "").replace(/[`*_\[\]()!>]/g, "").replace(/\s+/g, " ").trim().slice(0, 180);
       const relative = path.relative(base, absolute).split(path.sep).join("/");
       const topLevel = relative.split("/")[0];
       const collection = topLevel === "drafts" ? "drafts" : topLevel === "published" ? "published" : "library";
-      files.push({ path: relative, name: entry.name, title, excerpt, modifiedAt: stat.mtimeMs, collection });
+      const wordCount = countDocumentWords(content);
+      files.push({
+        path: relative,
+        name: entry.name,
+        title,
+        excerpt,
+        modifiedAt: stat.mtimeMs,
+        collection,
+        ...(parsed.meta.tags?.length ? { tags: parsed.meta.tags } : {}),
+        ...(parsed.meta.stage ? { stage: parsed.meta.stage } : {}),
+        ...(parsed.meta.targetWords ? { targetWords: parsed.meta.targetWords } : {}),
+        ...(parsed.meta.platform ? { platform: parsed.meta.platform } : {}),
+        wordCount,
+      });
     }
   }
   return files;
@@ -95,16 +110,78 @@ export async function listMarkdown(workspace: WorkspaceInfo): Promise<MarkdownFi
   return (await walkMarkdown(workspace.libraryPath)).sort((a, b) => b.modifiedAt - a.modifiedAt);
 }
 
+function extractMatchSnippet(raw: string, terms: string[]): string | undefined {
+  const plain = stripFrontmatter(raw)
+    .replace(/^#+\s+/gm, "")
+    .replace(/!\[[^\]]*\]\([^)]*\)/g, "")
+    .replace(/\[([^\]]+)\]\([^)]*\)/g, "$1")
+    .replace(/[`*_>]/g, "")
+    .replace(/\s+/g, " ")
+    .trim();
+  if (!plain) return undefined;
+  const lower = plain.toLocaleLowerCase();
+  let hit = -1;
+  for (const term of terms) {
+    const idx = lower.indexOf(term);
+    if (idx >= 0 && (hit === -1 || idx < hit)) hit = idx;
+  }
+  if (hit === -1) return plain.slice(0, 80);
+  const start = Math.max(0, hit - 20);
+  const end = Math.min(plain.length, hit + 64);
+  const prefix = start > 0 ? "…" : "";
+  const suffix = end < plain.length ? "…" : "";
+  return `${prefix}${plain.slice(start, end).trim()}${suffix}`;
+}
+
+function scoreDocument(file: MarkdownFile, content: string, needle: string, terms: string[]): number {
+  const title = file.title.toLocaleLowerCase();
+  const filePath = file.path.toLocaleLowerCase();
+  const tagsText = (file.tags || []).map((tag) => tag.toLocaleLowerCase()).join(" ");
+  const body = stripFrontmatter(content).toLocaleLowerCase();
+  const headings = (body.match(/^#+\s+.+$/gm) || []).join("\n");
+  const haystack = `${title}\n${filePath}\n${tagsText}\n${body}`;
+  if (!terms.every((term) => haystack.includes(term))) return -1;
+
+  let score = 0;
+  if (filePath === needle) score += 140;
+  if (title === needle) score += 120;
+  if (title.includes(needle)) score += 60;
+  if (filePath.includes(needle)) score += 25;
+  for (const term of terms) {
+    const cleanTerm = term.replace(/^#+/, "");
+    if (title.includes(term) || (cleanTerm && title.includes(cleanTerm))) score += 28;
+    if (cleanTerm && tagsText.includes(cleanTerm)) score += 24;
+    if (headings.includes(term)) score += 14;
+    if (filePath.includes(term)) score += 10;
+    let pos = 0;
+    let hits = 0;
+    while (hits < 5) {
+      const found = body.indexOf(term, pos);
+      if (found === -1) break;
+      hits++;
+      pos = found + term.length;
+    }
+    score += hits * 3;
+  }
+  return score;
+}
+
 export async function searchMarkdown(workspace: WorkspaceInfo, query: string, collection: MarkdownFile["collection"]): Promise<MarkdownFile[]> {
   const needle = query.trim().toLocaleLowerCase();
   const files = (await listMarkdown(workspace)).filter((file) => file.collection === collection);
   if (!needle) return files;
-  const matches: MarkdownFile[] = [];
+  const terms = needle.split(/\s+/).filter(Boolean);
+  const scored: Array<{ file: MarkdownFile; score: number }> = [];
   for (const file of files) {
     const content = await readMarkdown(workspace, file.path);
-    if (`${file.title}\n${file.path}\n${content}`.toLocaleLowerCase().includes(needle)) matches.push(file);
+    const score = scoreDocument(file, content, needle, terms);
+    if (score >= 0) {
+      scored.push({ file: { ...file, matchSnippet: extractMatchSnippet(content, terms) }, score });
+    }
   }
-  return matches;
+  return scored
+    .sort((a, b) => b.score - a.score || b.file.modifiedAt - a.file.modifiedAt)
+    .map(({ file }) => file);
 }
 
 export async function readMarkdown(workspace: WorkspaceInfo, relativePath: string): Promise<string> {
@@ -147,7 +224,7 @@ export async function saveMarkdown(workspace: WorkspaceInfo, relativePath: strin
   if (!source.toLowerCase().endsWith(".md")) throw new Error("Only Markdown files can be edited.");
   const previous = await fs.readFile(source, "utf8");
   if (expectedContent !== undefined && previous !== expectedContent) throw new Error("This file changed outside the editor. Reload it before saving to avoid overwriting changes.");
-  const title = content.match(/^#[ \t]+(.+?)(?:\r?\n|$)/)?.[1]?.trim() || path.basename(source, path.extname(source));
+  const title = stripFrontmatter(content).match(/^#[ \t]+(.+?)(?:\r?\n|$)/)?.[1]?.trim() || path.basename(source, path.extname(source));
   const destination = path.join(path.dirname(source), `${safeSlug(title)}.md`);
   const caseOnly = source !== destination && source.toLowerCase() === destination.toLowerCase();
   if (source !== destination && !caseOnly) {
@@ -243,18 +320,75 @@ export async function publishDraft(workspace: WorkspaceInfo, relativePath: strin
 }
 
 export async function searchLibrary(workspace: WorkspaceInfo, query: string, collection?: MarkdownFile["collection"]): Promise<MarkdownFile[]> {
-  const needle = query.trim().toLowerCase();
+  const needle = query.trim().toLocaleLowerCase();
   if (!needle) return [];
+  const terms = needle.split(/\s+/).filter(Boolean);
   const results: { file: MarkdownFile; score: number }[] = [];
   for (const file of await listMarkdown(workspace)) {
     if (collection && file.collection !== collection) continue;
-    const filePath = file.path.toLowerCase();
-    if (filePath === needle) results.push({ file, score: 0 });
-    else if (file.title.toLowerCase().includes(needle)) results.push({ file, score: 1 });
-    else if (filePath.includes(needle)) results.push({ file, score: 2 });
-    else if ((await readMarkdown(workspace, file.path)).toLowerCase().includes(needle)) results.push({ file, score: 3 });
+    const content = await readMarkdown(workspace, file.path);
+    const score = scoreDocument(file, content, needle, terms);
+    if (score >= 0) {
+      results.push({ file: { ...file, matchSnippet: extractMatchSnippet(content, terms) }, score });
+    }
   }
-  return results.sort((a, b) => a.score - b.score).slice(0, 8).map(({ file }) => file);
+  return results
+    .sort((a, b) => b.score - a.score || b.file.modifiedAt - a.file.modifiedAt)
+    .slice(0, 8)
+    .map(({ file }) => file);
+}
+
+export async function quickCapture(workspace: WorkspaceInfo, rawText: string, tags?: string[]): Promise<MarkdownFile> {
+  const text = rawText.trim();
+  if (!text) throw new Error("Capture content cannot be empty.");
+  const firstLine = text.split(/\r?\n/, 1)[0].replace(/^#+\s*/, "").trim();
+  const baseTitle = firstLine.slice(0, 28) || "灵感速记";
+  const directory = await fs.realpath(workspace.libraryPath);
+  const target = await unusedPath(directory, baseTitle);
+  const finalTitle = path.basename(target, ".md");
+  const cleanTags = normalizeTags(tags);
+  const header = cleanTags.length ? serializeFrontmatter({ tags: cleanTags }) : "";
+  const body = text.includes("\n") ? `# ${finalTitle}\n\n${text}\n` : `# ${finalTitle}\n\n${text}\n`;
+  await fs.writeFile(target, `${header}${body}`, { encoding: "utf8", flag: "wx" });
+  return (await listMarkdown(workspace)).find((file) => path.join(workspace.libraryPath, file.path) === target)!;
+}
+
+export async function updateDocumentMeta(
+  workspace: WorkspaceInfo,
+  relativePath: string,
+  patch: Partial<DocumentMeta>,
+): Promise<{ file: MarkdownFile; content: string }> {
+  const source = await resolveLibraryPath(workspace, relativePath);
+  if (!source.toLowerCase().endsWith(".md")) throw new Error("Only Markdown files can be updated.");
+  const previous = await fs.readFile(source, "utf8");
+  const updated = withFrontmatter(previous, patch);
+  if (updated !== previous) {
+    await fs.writeFile(source, updated, "utf8");
+  }
+  const file = (await listMarkdown(workspace)).find((item) => path.join(workspace.libraryPath, item.path) === source)!;
+  return { file, content: updated };
+}
+
+export async function getPinnedMaterialsContext(workspace: WorkspaceInfo, pinnedPaths: string[]): Promise<string> {
+  const unique = [...new Set(pinnedPaths.map((p) => p.trim()).filter(Boolean))].slice(0, 4);
+  if (!unique.length) return "";
+  const all = await listMarkdown(workspace);
+  const sections: string[] = [];
+  for (const relativePath of unique) {
+    const file = all.find((item) => item.path === relativePath);
+    if (!file) continue;
+    try {
+      const content = stripFrontmatter(await readMarkdown(workspace, file.path)).trim();
+      const limit = 4000;
+      const excerpt = content.length > limit
+        ? `${content.slice(0, limit)}\n...(truncated; call read_material with "${file.path}" for full text)`
+        : content;
+      sections.push(`### Reference: ${file.title} (${file.path})\n${excerpt}`);
+    } catch {
+      // Skip unreadable references cleanly
+    }
+  }
+  return sections.length ? `Pinned library references:\n\n${sections.join("\n\n")}` : "";
 }
 
 export async function getDraftContext(workspace: WorkspaceInfo, relativePath?: string, snapshot?: string): Promise<string> {

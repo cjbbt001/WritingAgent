@@ -143,15 +143,19 @@ it("places the editor before the right Agent pane and hides the Agent without cl
   expect((screen.getByRole("textbox", { name: "Message Draft One" }) as HTMLTextAreaElement).value).toBe("Keep this unsent prompt");
 });
 
-it("uses heading mode icons and displays icon-free session names with numeric dates", async () => {
+it("uses segmented mode navigation and displays icon-free session names with numeric dates", async () => {
   render(<App />);
   const libraryButton = await screen.findByRole("button", { name: "Library mode" });
+  const studioButton = screen.getByRole("button", { name: "Studio mode" });
   const modeGroup = screen.getByRole("group", { name: "Workspace mode" });
   expect(modeGroup.closest(".sidebar-section-heading")).toBeTruthy();
-  expect(document.querySelectorAll(".activity-rail button")).toHaveLength(1);
+  expect(document.querySelector(".activity-rail")).toBeNull();
+  expect(document.querySelector(".sidebar-bottom .sidebar-settings-button")).toBeTruthy();
   expect(document.querySelector(".sidebar-row svg")).toBeNull();
   expect(document.querySelector(".sidebar-row time")?.textContent).toBe("11.16");
   expect(document.querySelector(".sidebar-mode-label")?.textContent).toBe("Writing");
+  fireEvent.click(studioButton);
+  await waitFor(() => expect(document.querySelector(".sidebar-mode-label")?.textContent).toBe("Studio"));
   fireEvent.click(libraryButton);
   await waitFor(() => expect(document.querySelector(".sidebar-mode-label")?.textContent).toBe("Library"));
   fireEvent.click(screen.getByRole("button", { name: "Writing mode" }));
@@ -275,4 +279,109 @@ it("opens a nested published file from quick search with the keyboard", async ()
   fireEvent.keyDown(input, { key: "Enter" });
   await waitFor(() => expect(window.draftOne.readMarkdown).toHaveBeenCalledWith(article.path));
   await screen.findByText("City", { selector: "summary" });
+});
+
+it("supports Studio quick capture, outline navigation, @ material pinning, styles, and export studio", async () => {
+  const draft: MarkdownFile = {
+    path: "drafts/Essay.md",
+    name: "Essay.md",
+    title: "Essay",
+    excerpt: "Draft excerpt",
+    modifiedAt: Date.now(),
+    collection: "drafts",
+    stage: "review",
+    tags: ["opinion"],
+    targetWords: 2000,
+    wordCount: 420,
+  };
+  const refNote: MarkdownFile = {
+    path: "published/Attention.md",
+    name: "Attention.md",
+    title: "Attention",
+    excerpt: "Reference note",
+    modifiedAt: Date.now(),
+    collection: "published",
+    tags: ["opinion"],
+    wordCount: 1100,
+  };
+  vi.mocked(window.draftOne.listMarkdown).mockResolvedValue([draft, refNote]);
+  window.draftOne.readMarkdown = vi.fn().mockResolvedValue("---\nstage: review\ntags: [opinion]\ntargetWords: 2000\n---\n\n# Essay\n\n## Core Thesis\n\nBody text.");
+  window.draftOne.quickCapture = vi.fn().mockResolvedValue({
+    path: "Fleeting.md",
+    name: "Fleeting.md",
+    title: "Fleeting",
+    excerpt: "Fleeting idea",
+    modifiedAt: Date.now(),
+    collection: "library",
+  });
+  window.draftOne.exportFile = vi.fn().mockResolvedValue("E:/writing/Essay.md");
+  window.draftOne.saveUiPreferences = vi.fn(async (ui) => ({
+    language: "en",
+    theme: "dark",
+    editorFontSize: 16,
+    agentFontSize: 15,
+    draftEditMode: "review",
+    sessionTitleModel: null,
+    editorLineHeight: 1.7,
+    editorWidth: "medium",
+    showWordCount: true,
+    autoSaveMinutes: 10,
+    showThinking: true,
+    customInstructions: "",
+    styles: [{ id: "deep", name: "Deep Essay", platform: "WeChat", rules: "Stay concise.", referencePaths: [] }],
+    activeStyleId: ui.activeStyleId ?? null,
+    ...ui,
+  }));
+  window.draftOne.getAppSettings = vi.fn().mockResolvedValue({
+    ui: {
+      language: "en",
+      autoSaveMinutes: 10,
+      styles: [{ id: "deep", name: "Deep Essay", platform: "WeChat", rules: "Stay concise.", referencePaths: [] }],
+      activeStyleId: null,
+    },
+  });
+
+  render(<App />);
+  // 1. Switch to Studio board and submit Quick Capture
+  fireEvent.click(await screen.findByRole("button", { name: "Studio mode" }));
+  const captureInput = await screen.findByRole("textbox", { name: "Quick capture placeholder" });
+  fireEvent.change(captureInput, { target: { value: "A quiet idea worth exploring" } });
+  fireEvent.submit(captureInput.closest("form")!);
+  await waitFor(() => expect(window.draftOne.quickCapture).toHaveBeenCalledWith("A quiet idea worth exploring"));
+
+  // 2. Open draft from Studio card -> enters Writing mode with frontmatter stripped in editor
+  fireEvent.click(screen.getByText("Essay"));
+  const editor = await screen.findByRole("textbox", { name: "Draft editor" });
+  await waitFor(() => expect((editor as HTMLTextAreaElement).value).toBe("# Essay\n\n## Core Thesis\n\nBody text."));
+
+  // 3. Toggle Outline drawer
+  fireEvent.click(screen.getByRole("button", { name: "Outline" }));
+  expect(screen.getByRole("button", { name: "Core Thesis" })).toBeTruthy();
+
+  // 4. Open Export modal and trigger .md export
+  fireEvent.click(screen.getByRole("button", { name: "Export" }));
+  const exportDialog = await screen.findByRole("dialog", { name: "Export & Distribute" });
+  expect(exportDialog).toBeTruthy();
+  fireEvent.click(screen.getByRole("button", { name: "Export .md" }));
+  await waitFor(() => expect(window.draftOne.exportFile).toHaveBeenCalledWith("Essay", "# Essay\n\n## Core Thesis\n\nBody text.", "md"));
+  fireEvent.keyDown(exportDialog, { key: "Escape" });
+
+  // 5. Pin reference via @ mention and send message with pinnedPaths
+  const composer = screen.getByRole("textbox", { name: "Message Draft One" });
+  fireEvent.change(composer, { target: { value: "@Att" } });
+  const option = await screen.findByRole("option", { name: /@Attention/ });
+  fireEvent.click(option);
+  fireEvent.change(composer, { target: { value: "Compare with my earlier essay" } });
+  fireEvent.click(screen.getByTitle("Send message"));
+  await waitFor(() =>
+    expect(window.draftOne.sendMessage).toHaveBeenCalledWith(
+      session.id,
+      "Compare with my earlier essay",
+      undefined,
+      "review",
+      draft.path,
+      "E:/writing",
+      [refNote.path],
+    ),
+  );
 });

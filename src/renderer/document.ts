@@ -1,5 +1,16 @@
+import { combineFrontmatter, countDocumentWords, estimateReadingMinutes, parseFrontmatter, stripFrontmatter } from "../shared/frontmatter";
+
 export function documentBody(text: string): string {
-  return text.replace(/^#[ \t]*[^\n]*(?:\n|$)/, "").replace(/^\r?\n/, "");
+  return stripFrontmatter(text).replace(/^#[ \t]*[^\n]*(?:\r?\n|$)/, "").replace(/^\r?\n/, "");
+}
+
+export function documentWithoutFrontmatter(text: string): string {
+  return stripFrontmatter(text);
+}
+
+export function replaceBodyPreservingFrontmatter(raw: string, nextBody: string): string {
+  const { rawFrontmatter } = parseFrontmatter(raw);
+  return combineFrontmatter(rawFrontmatter, nextBody);
 }
 
 export function sameDocument(left: string, right: string): boolean {
@@ -8,18 +19,29 @@ export function sameDocument(left: string, right: string): boolean {
 }
 
 export function withTitle(text: string, title: string, stripHeading = true): string {
-  return `# ${title}\n\n${stripHeading ? documentBody(text) : text}`;
+  const { rawFrontmatter, body } = parseFrontmatter(text);
+  const content = stripHeading ? documentBody(text) : body;
+  return combineFrontmatter(rawFrontmatter, `# ${title}\n\n${content}`);
 }
 
 export function documentTitle(text: string): string {
-  return text.match(/^#[ \t]+([^\r\n]*)/)?.[1]?.trim() || "";
+  return stripFrontmatter(text).match(/^#[ \t]+([^\r\n]*)/)?.[1]?.trim() || "";
 }
 
 export function wordCount(text: string): number {
-  const visible = text.replace(/!\[[^\]]*\]\([^)]*\)/g, "").replace(/\[([^\]]+)\]\([^)]*\)/g, "$1");
-  const cjk = (visible.match(/\p{Script=Han}/gu) || []).length;
-  const latin = (visible.match(/[\p{Script=Latin}\p{Number}]+(?:[-'’][\p{Script=Latin}\p{Number}]+)*/gu) || []).length;
-  return cjk + latin;
+  return countDocumentWords(text);
+}
+
+export function readingMinutes(words: number): number {
+  return estimateReadingMinutes(words);
+}
+
+export function formatCompactCount(count: number): string {
+  if (count >= 1000) {
+    const k = count / 1000;
+    return `${k >= 10 ? Math.round(k) : Number(k.toFixed(1))}k`;
+  }
+  return String(count);
 }
 
 export type SaveState = "saved" | "dirty" | "saving" | "error";

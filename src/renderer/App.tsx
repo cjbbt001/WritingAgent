@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   BookOpen,
   Check,
@@ -15,6 +15,9 @@ import type {
   AgentMessage,
   AppMode,
   ChatSessionSummary,
+  DocumentMeta,
+  DraftStage,
+  LibrarySort,
   MarkdownFile,
   ModelSummary,
   PendingDraftEdit,
@@ -22,6 +25,7 @@ import type {
   ThinkingLevel,
   UiPreferences,
   WorkspaceInfo,
+  WritingStyle,
 } from "../shared/types";
 import { LanguageContext, translate } from "./i18n";
 import { SettingsDialog, type SettingsPage } from "./SettingsDialog";
@@ -30,6 +34,9 @@ import { WorkspaceSidebar } from "./WorkspaceSidebar";
 import { DraftPane } from "./DraftPane";
 import { ChatPane } from "./ChatPane";
 import { LibraryView } from "./LibraryView";
+import { StudioView, type StudioFilter } from "./StudioView";
+import { ExportDialog } from "./ExportDialog";
+import { StylePresetsDialog } from "./StylePresetsDialog";
 
 interface ChatTurn extends AgentMessage {
   id: string;
@@ -88,6 +95,12 @@ function App() {
   const [selectedArticle, setSelectedArticle] = useState<MarkdownFile | null>(null);
   const [articleText, setArticleText] = useState("");
   const [search, setSearch] = useState("");
+  const [selectedTag, setSelectedTag] = useState("");
+  const [librarySort, setLibrarySort] = useState<LibrarySort>("modified");
+  const [studioFilter, setStudioFilter] = useState<StudioFilter>("all");
+  const [pinnedPaths, setPinnedPaths] = useState<string[]>([]);
+  const [showExport, setShowExport] = useState(false);
+  const [showStyles, setShowStyles] = useState(false);
   const [showAgent, setShowAgent] = useState(true);
   const [settingsPage, setSettingsPage] = useState<SettingsPage | null>(null);
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
@@ -558,10 +571,11 @@ function App() {
     }
   };
 
-  const send = async () => {
-    const text = input.trim();
+  const send = async (overrideText?: string) => {
+    const text = (overrideText ?? input).trim();
     if (!text || running || sending.current || startingSession.current || reviewInFlight.current || switchingModel || composition.current.draft) return;
     if (
+      !overrideText &&
       selectionReference &&
       (selectionReference.path !== liveDraft.current.file?.path ||
         !sameDocument(liveDraft.current.text, selectionReference.document))
@@ -576,7 +590,7 @@ function App() {
       let current = session;
       if (!current) current = await window.draftOne.createSession();
       await flushDraft();
-      if (selectionReference && (selectionReference.path !== liveDraft.current.file?.path || !sameDocument(await window.draftOne.readMarkdown(selectionReference.path), selectionReference.document))) {
+      if (!overrideText && selectionReference && (selectionReference.path !== liveDraft.current.file?.path || !sameDocument(await window.draftOne.readMarkdown(selectionReference.path), selectionReference.document))) {
         throw new Error(t("The selected passage changed. Select it again before sending."));
       }
       if (currentView.current.workspace?.path !== workspace?.path || currentView.current.session?.id !== session?.id) {
@@ -597,14 +611,21 @@ function App() {
         setSessions((items) => [current!, ...items]);
         currentView.current = { workspace, session: current };
       }
-      setInput("");
+      if (!overrideText) setInput("");
       setError("");
       loadingHistory.current = null;
       setTurns((items) => [...items, { id: crypto.randomUUID(), role: "user", text }]);
-      setSelectionReference(null);
-      const selection = selectionReference && { text: selectionReference.text, before: selectionReference.before, after: selectionReference.after };
+      const selection = !overrideText && selectionReference
+        ? { text: selectionReference.text, before: selectionReference.before, after: selectionReference.after }
+        : undefined;
+      if (!overrideText) setSelectionReference(null);
       sending.current = false;
-      await window.draftOne.sendMessage(current.id, text, selection || undefined, uiPreferences?.draftEditMode ?? "review", path, workspace?.path);
+      const validPins = pinnedPaths.filter((item) => item !== path && files.some((file) => file.path === item));
+      if (validPins.length > 0) {
+        await window.draftOne.sendMessage(current.id, text, selection, uiPreferences?.draftEditMode ?? "review", path, workspace?.path, validPins);
+      } else {
+        await window.draftOne.sendMessage(current.id, text, selection, uiPreferences?.draftEditMode ?? "review", path, workspace?.path);
+      }
     } catch (cause) {
       if (requestSessionId) {
         streams.current.delete(requestSessionId);
@@ -651,6 +672,7 @@ function App() {
       await flushArticle();
       setSelectedCollection(collection);
       setSearch("");
+      setSelectedTag("");
       setSelectedArticle(null);
       setArticleText("");
       setArticleDirty(false);
@@ -757,6 +779,7 @@ function App() {
           setDraftText("");
         }
         setSelectionReference((current) => current?.path === file.path || current?.path === source.path ? null : current);
+        setPinnedPaths((current) => current.filter((item) => item !== source.path && item !== file.path));
         setPendingEdits((current) => current.filter((edit) => edit.workspacePath !== workspace?.path || (edit.path !== source.path && edit.path !== file.path)));
         if (session?.draftPath === source.path || session?.draftPath === file.path)
           setSession((current) => (current ? { ...current, draftPath: undefined } : current));
@@ -1096,6 +1119,7 @@ function App() {
     if (!chosen) return;
     setWorkspace(chosen);
     setSelectionReference(null);
+    setPinnedPaths([]);
     setActiveDraft(null);
     setSelectedArticle(null);
     setSession(null);
@@ -1129,19 +1153,184 @@ function App() {
     };
   }, [files, selectedCollection, search, workspace?.path]);
 
+  const availableTags = useMemo(() => {
+    const counts = new Map<string, number>();
+    for (const file of files) {
+      if (file.collection !== selectedCollection) continue;
+      for (const tag of file.tags || []) {
+        counts.set(tag, (counts.get(tag) || 0) + 1);
+      }
+    }
+    return [...counts.entries()].sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0])).map(([tag]) => tag);
+  }, [files, selectedCollection]);
+
+  const visibleLibraryFiles = useMemo(() => {
+    const tagged = selectedTag
+      ? filteredFiles.filter((file) => (file.tags || []).includes(selectedTag))
+      : filteredFiles;
+    if (search.trim()) return tagged;
+    const copy = [...tagged];
+    if (librarySort === "title") copy.sort((a, b) => a.title.localeCompare(b.title));
+    else if (librarySort === "words") copy.sort((a, b) => (b.wordCount ?? 0) - (a.wordCount ?? 0));
+    else copy.sort((a, b) => b.modifiedAt - a.modifiedAt);
+    return copy;
+  }, [filteredFiles, selectedTag, librarySort, search]);
+
+  const pinnedFiles = useMemo(
+    () =>
+      pinnedPaths
+        .filter((item) => item !== activeDraft?.path)
+        .map((item) => files.find((file) => file.path === item))
+        .filter((file): file is MarkdownFile => Boolean(file)),
+    [pinnedPaths, files, activeDraft?.path],
+  );
+
+  const pinFile = (filePath: string) => {
+    setPinnedPaths((current) => (current.includes(filePath) ? current : [...current, filePath].slice(0, 4)));
+  };
+
+  const unpinFile = (filePath: string) => {
+    setPinnedPaths((current) => current.filter((item) => item !== filePath));
+  };
+
+  const togglePinFile = (filePath: string) => {
+    setPinnedPaths((current) =>
+      current.includes(filePath) ? current.filter((item) => item !== filePath) : [...current, filePath].slice(0, 4),
+    );
+  };
+
+  const updateDraftMeta = async (patch: Partial<DocumentMeta>) => {
+    const target = liveDraft.current.file;
+    if (!target || reviewInFlight.current) return;
+    try {
+      await flushDraft();
+      const latest = liveDraft.current.file;
+      if (!latest) return;
+      mutating.current++;
+      try {
+        const result = await window.draftOne.updateDocumentMeta(latest.path, patch);
+        savedDraftText.current = result.content;
+        liveDraft.current = { file: result.file, text: result.content };
+        setActiveDraft(result.file);
+        setDraftText(result.content);
+        setSaveState("saved");
+        setFiles((items) => items.map((item) => (item.path === latest.path ? result.file : item)));
+      } finally {
+        mutating.current--;
+      }
+    } catch (cause) {
+      setError(String(cause));
+    }
+  };
+
+  const updateArticleMeta = async (patch: Partial<DocumentMeta>) => {
+    const target = liveArticle.current.file;
+    if (!target || reviewInFlight.current) return;
+    try {
+      await flushArticle();
+      const latest = liveArticle.current.file;
+      if (!latest) return;
+      mutating.current++;
+      try {
+        const result = await window.draftOne.updateDocumentMeta(latest.path, patch);
+        savedArticleText.current = result.content;
+        liveArticle.current = { file: result.file, text: result.content, dirty: false };
+        setSelectedArticle(result.file);
+        setArticleText(withTitle(result.content, result.file.title));
+        setArticleDirty(false);
+        setArticleSaveState("saved");
+        setFiles((items) => items.map((item) => (item.path === latest.path ? result.file : item)));
+      } finally {
+        mutating.current--;
+      }
+    } catch (cause) {
+      setError(String(cause));
+    }
+  };
+
+  const updateStudioStage = async (file: MarkdownFile, stage: DraftStage) => {
+    try {
+      if (liveDraft.current.file?.path === file.path) {
+        await updateDraftMeta({ stage });
+        return;
+      }
+      const result = await window.draftOne.updateDocumentMeta(file.path, { stage });
+      setFiles((items) => items.map((item) => (item.path === file.path ? result.file : item)));
+    } catch (cause) {
+      setError(String(cause));
+    }
+  };
+
+  const handleQuickCapture = async (text: string) => {
+    try {
+      await window.draftOne.quickCapture(text);
+      await refreshFiles();
+    } catch (cause) {
+      setError(String(cause));
+    }
+  };
+
+  const openFromStudioDraft = async (file: MarkdownFile) => {
+    await switchMode("writing");
+    await selectDraft(file);
+  };
+
+  const openFromStudioLibrary = async (file: MarkdownFile) => {
+    await switchMode("library");
+    setSelectedCollection(file.collection);
+    await selectArticle(file);
+  };
+
+  const selectStyle = (styleId: string | null) => {
+    void window.draftOne
+      .saveUiPreferences({ activeStyleId: styleId })
+      .then(setUiPreferences)
+      .catch((cause) => setError(String(cause)));
+  };
+
+  const saveStyles = async (styles: WritingStyle[], activeStyleId: string | null) => {
+    try {
+      const updated = await window.draftOne.saveUiPreferences({ styles, activeStyleId });
+      setUiPreferences(updated);
+    } catch (cause) {
+      setError(String(cause));
+    }
+  };
+
+  const adaptWithAgent = (prompt: string) => {
+    setShowAgent(true);
+    void send(prompt);
+  };
+
+  const writingStyles = uiPreferences?.styles ?? [];
+  const activeStyleId = uiPreferences?.activeStyleId ?? null;
+
   return (
     <LanguageContext.Provider value={uiPreferences?.language || "en"}>
       <div className="app-shell">
         <header className="titlebar" inert={settingsPage !== null}>
           {workspace && (
-            <button
-              className="icon-button"
-              title={t(sidebarCollapsed ? "Show sidebar" : "Hide sidebar")}
-              aria-pressed={!sidebarCollapsed}
-              onClick={() => setSidebarCollapsed((collapsed) => !collapsed)}
-            >
-              {sidebarCollapsed ? <PanelLeftOpen size={17} /> : <PanelLeftClose size={17} />}
-            </button>
+            <>
+              <button
+                className="icon-button"
+                title={t(sidebarCollapsed ? "Show sidebar" : "Hide sidebar")}
+                aria-pressed={!sidebarCollapsed}
+                onClick={() => setSidebarCollapsed((collapsed) => !collapsed)}
+              >
+                {sidebarCollapsed ? <PanelLeftOpen size={16} /> : <PanelLeftClose size={16} />}
+              </button>
+              <span className="titlebar-brand">Draft One</span>
+              {sidebarCollapsed && (
+                <button
+                  className="icon-button title-settings"
+                  title={t("Settings")}
+                  aria-label={t("Settings")}
+                  onClick={() => setSettingsPage("general")}
+                >
+                  <Settings size={15} />
+                </button>
+              )}
+            </>
           )}
         </header>
         {!workspace ? (
@@ -1158,23 +1347,26 @@ function App() {
         ) : (
           <>
             <div className="workspace-layout" inert={settingsPage !== null}>
-              <nav className="activity-rail" aria-label={t("Workspace tools")}>
-                <div className="rail-spacer" />
-                <button className="rail-button" title={t("Settings")} onClick={() => setSettingsPage("general")}>
-                  <Settings size={18} />
-                </button>
-              </nav>
               {!sidebarCollapsed && (
                 <WorkspaceSidebar
                   workspacePath={workspace.path}
                   mode={mode}
+                  studioFilter={studioFilter}
+                  setStudioFilter={setStudioFilter}
+                  styles={writingStyles}
+                  activeStyleId={activeStyleId}
+                  onSelectStyle={selectStyle}
+                  onOpenStyles={() => setShowStyles(true)}
                   sessions={sessions}
                   selectedSessionId={session?.id}
                   activeDraftPath={activeDraft?.path}
                   files={files}
-                  filteredFiles={filteredFiles}
+                  filteredFiles={visibleLibraryFiles}
                   search={search}
                   selectedCollection={selectedCollection}
+                  selectedTag={selectedTag}
+                  availableTags={availableTags}
+                  librarySort={librarySort}
                   selectedArticlePath={selectedArticle?.path}
                   switchMode={switchMode}
                   createSession={createSession}
@@ -1182,14 +1374,17 @@ function App() {
                   selectSession={selectSession}
                   selectDraft={selectDraft}
                   selectCollection={selectCollection}
+                  selectTag={setSelectedTag}
+                  setLibrarySort={setLibrarySort}
                   selectArticle={selectArticle}
                   setSearch={setSearch}
                   chooseWorkspace={chooseWorkspace}
+                  openSettings={() => setSettingsPage("general")}
                   setContextMenu={(menu) => { setSessionMenu(null); setContextMenu(menu); }}
                   setSessionMenu={(menu) => { setContextMenu(null); setSessionMenu(menu); }}
                 />
               )}
-              <main className={`main-view ${mode === "writing" ? "writing-view" : "library-view"}`}>
+              <main className={`main-view ${mode === "writing" ? "writing-view" : mode === "studio" ? "studio-shell" : "library-view"}`}>
                 {mode === "library" && (
                   <div className="view-toolbar">
                     <span className="pane-title">
@@ -1197,14 +1392,24 @@ function App() {
                     </span>
                     <div className="toolbar-spacer" />
                     <button className="subtle-button" onClick={() => void newLibraryFile()}>
-                      <FilePlus2 size={15} /> {t("New")}
+                      <FilePlus2 size={14} /> {t("New")}
                     </button>
                     <span className="file-count">
-                      {filteredFiles.length} {t("notes")}
+                      {visibleLibraryFiles.length} {t("notes")}
                     </span>
                   </div>
                 )}
-                {mode === "writing" ? (
+                {mode === "studio" ? (
+                  <StudioView
+                    files={files}
+                    filter={studioFilter}
+                    onCreateDraft={createDraft}
+                    onQuickCapture={handleQuickCapture}
+                    onOpenDraft={openFromStudioDraft}
+                    onOpenLibraryFile={openFromStudioLibrary}
+                    onUpdateStage={updateStudioStage}
+                  />
+                ) : mode === "writing" ? (
                   <div className={`writing-columns ${showAgent ? "with-agent" : ""}`}>
                     <DraftPane
                       activeDraft={activeDraft}
@@ -1213,7 +1418,7 @@ function App() {
                       saveState={saveState}
                       agentToggle={!showAgent && (
                         <button className="icon-button" title={t("Show Agent")} aria-label={t("Show Agent")} onClick={() => setShowAgent(true)}>
-                          <PanelRightOpen size={17} />
+                          <PanelRightOpen size={16} />
                         </button>
                       )}
                       openDraftMenu={(x, y, file) => { setSessionMenu(null); setContextMenu({ x, y, file }); }}
@@ -1225,6 +1430,9 @@ function App() {
                       saveActiveDraft={saveActiveDraft}
                       openDraft={openDraft}
                       createDraft={createDraft}
+                      onUpdateMeta={(patch) => void updateDraftMeta(patch)}
+                      onOpenExport={() => setShowExport(true)}
+                      onPublishDraft={(file) => void publish(file)}
                       resolvePendingEdit={resolvePendingEdit}
                       setSelectedText={selectDraftPassage}
                       setDraftComposing={setDraftComposing}
@@ -1255,7 +1463,14 @@ function App() {
                       error={error}
                       endOfChat={endOfChat}
                       activeDraft={activeDraft}
-                      draftText={draftText}
+                      allFiles={files}
+                      pinnedFiles={pinnedFiles}
+                      onPinFile={pinFile}
+                      onUnpinFile={unpinFile}
+                      styles={writingStyles}
+                      activeStyleId={activeStyleId}
+                      onChangeStyle={selectStyle}
+                      onOpenStyles={() => setShowStyles(true)}
                       selectionReference={selectionReference}
                       composerInput={composerInput}
                       input={input}
@@ -1267,7 +1482,7 @@ function App() {
                       }}
                       setInput={setInput}
                       openSource={openSource}
-                      send={send}
+                      send={() => void send()}
                       setThinking={setThinking}
                       changeModel={changeModel}
                       openSettings={() => setSettingsPage("models")}
@@ -1286,6 +1501,9 @@ function App() {
                     error={error}
                     showWordCount={uiPreferences?.showWordCount ?? true}
                     collectionCount={files.filter((file) => file.collection === selectedCollection).length}
+                    isPinned={Boolean(selectedArticle && pinnedPaths.includes(selectedArticle.path))}
+                    onTogglePin={togglePinFile}
+                    onUpdateMeta={(patch) => void updateArticleMeta(patch)}
                     setArticleComposing={setArticleComposing}
                     updateArticleText={updateArticleText}
                     saveArticle={saveActiveArticle}
@@ -1466,6 +1684,24 @@ function App() {
               </>
             )}
           </div>
+        )}
+        {showExport && activeDraft && (
+          <ExportDialog
+            title={activeDraft.title}
+            markdown={draftText}
+            onClose={() => setShowExport(false)}
+            onExportFile={(name, content, format) => window.draftOne.exportFile(name, content, format)}
+            onAdaptWithAgent={adaptWithAgent}
+          />
+        )}
+        {showStyles && (
+          <StylePresetsDialog
+            styles={writingStyles}
+            activeStyleId={activeStyleId}
+            libraryFiles={files}
+            onSave={saveStyles}
+            onClose={() => setShowStyles(false)}
+          />
         )}
         {settingsPage && (
           <SettingsDialog

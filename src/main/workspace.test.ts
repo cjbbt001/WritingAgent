@@ -7,7 +7,7 @@ const userData = await mkdtemp(path.join(os.tmpdir(), "writing-agent-settings-")
 const trash = vi.hoisted(() => ({ item: vi.fn() }));
 vi.mock("electron", () => ({ app: { getPath: () => userData }, shell: { trashItem: trash.item } }));
 
-const { createMarkdown, saveMarkdown, moveMarkdown, createDraft, deleteMarkdown, initializeWorkspace, publishDraft, readMarkdown, renameMarkdown, saveDraft, searchLibrary, searchMarkdown } = await import("./workspace");
+const { createMarkdown, saveMarkdown, moveMarkdown, createDraft, deleteMarkdown, initializeWorkspace, publishDraft, quickCapture, readMarkdown, renameMarkdown, saveDraft, searchLibrary, searchMarkdown, updateDocumentMeta } = await import("./workspace");
 
 describe("Markdown workspace", () => {
   let root: string;
@@ -124,6 +124,34 @@ describe("Markdown workspace", () => {
     await symlink(workspace.publishedPath, workspace.draftsPath, "junction");
     await expect(createDraft(workspace, "Must not publish")).rejects.toThrow(/real directory/i);
     await expect(readFile(path.join(workspace.publishedPath, "Must not publish.md"), "utf8")).rejects.toThrow();
+  });
+
+  it("supports quick capture, frontmatter metadata updates, and multi-term snippet search", async () => {
+    const captured = await quickCapture(workspace, "静谧写作工作台的核心在于减少干扰", ["产品", "极简"]);
+    expect(captured.collection).toBe("library");
+    expect(captured.tags).toEqual(["产品", "极简"]);
+
+    const draft = await createDraft(workspace, "Focus Essay");
+    const updated = await updateDocumentMeta(workspace, draft.path, {
+      stage: "review",
+      tags: ["观点"],
+      targetWords: 1800,
+    });
+    expect(updated.file.stage).toBe("review");
+    expect(updated.file.tags).toEqual(["观点"]);
+    expect(updated.file.targetWords).toBe(1800);
+
+    // Renaming via H1 heading preserves YAML frontmatter cleanly
+    const renamed = await saveMarkdown(workspace, updated.file.path, updated.content.replace("# Focus Essay", "# Quiet Focus"), updated.content);
+    expect(renamed.title).toBe("Quiet Focus");
+    expect(renamed.stage).toBe("review");
+    expect(renamed.tags).toEqual(["观点"]);
+
+    // Multi-term scored search returns snippet preview
+    const matches = await searchMarkdown(workspace, "工作台 干扰", "library");
+    expect(matches).toHaveLength(1);
+    expect(matches[0].path).toBe(captured.path);
+    expect(matches[0].matchSnippet).toContain("干扰");
   });
 });
 

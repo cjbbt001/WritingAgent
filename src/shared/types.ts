@@ -1,8 +1,26 @@
-export type AppMode = "writing" | "library";
+export type AppMode = "studio" | "writing" | "library";
 export type AppLanguage = "en" | "zh";
 export type AppTheme = "dark" | "light" | "system";
 export type EditorWidth = "narrow" | "medium" | "wide";
 export type DraftEditMode = "review" | "auto";
+export type DraftStage = "idea" | "drafting" | "review" | "ready";
+export type ExportTheme = "paper" | "charcoal" | "sage";
+export type LibrarySort = "modified" | "title" | "words";
+
+export interface DocumentMeta {
+  stage?: DraftStage;
+  tags?: string[];
+  targetWords?: number;
+  platform?: string;
+}
+
+export interface WritingStyle {
+  id: string;
+  name: string;
+  platform: string;
+  rules: string;
+  referencePaths: string[];
+}
 
 export interface WorkspaceInfo {
   path: string;
@@ -18,6 +36,12 @@ export interface MarkdownFile {
   excerpt: string;
   modifiedAt: number;
   collection: "library" | "drafts" | "published";
+  tags?: string[];
+  stage?: DraftStage;
+  targetWords?: number;
+  platform?: string;
+  wordCount?: number;
+  matchSnippet?: string;
 }
 
 export type ThinkingLevel = "off" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max";
@@ -68,6 +92,8 @@ export interface UiPreferences {
   autoSaveMinutes: number;
   showThinking: boolean;
   customInstructions: string;
+  styles?: WritingStyle[];
+  activeStyleId?: string | null;
 }
 
 export interface AppSettings {
@@ -177,12 +203,15 @@ export interface DraftOneApi {
   readMarkdown(path: string): Promise<string>;
   createDraft(title: string): Promise<MarkdownFile>;
   createMarkdown(title: string, collection: MarkdownFile["collection"]): Promise<MarkdownFile>;
+  quickCapture(text: string, tags?: string[]): Promise<MarkdownFile>;
+  updateDocumentMeta(path: string, patch: Partial<DocumentMeta>): Promise<{ file: MarkdownFile; content: string }>;
   saveMarkdown(path: string, content: string, expectedContent?: string): Promise<MarkdownFile>;
   moveMarkdown(path: string, collection: MarkdownFile["collection"]): Promise<MarkdownFile>;
   saveDraft(path: string, content: string, expectedContent?: string): Promise<void>;
   deleteMarkdown(path: string): Promise<void>;
   renameMarkdown(path: string, name: string): Promise<MarkdownFile>;
   publishDraft(path: string): Promise<MarkdownFile>;
+  exportFile(defaultName: string, content: string, format: "md" | "html"): Promise<string | null>;
   readImage(documentPath: string, imagePath: string): Promise<string>;
   saveImage(dataBase64: string, mimeType: string, sourceRelativePath?: string): Promise<string>;
   getModelSummary(): Promise<ModelSummary>;
@@ -206,7 +235,7 @@ export interface DraftOneApi {
   listDraftEdits(): Promise<PendingDraftEdit[]>;
   reviewDraftEdit(sessionId: string, editId: string, revision: number, index: number | null, accept: boolean, workspacePath?: string): Promise<DraftReviewResult>;
   getMessages(sessionId: string): Promise<AgentMessage[]>;
-  sendMessage(sessionId: string, text: string, selection?: DraftSelection, editMode?: DraftEditMode, draftPath?: string | null, workspacePath?: string): Promise<void>;
+  sendMessage(sessionId: string, text: string, selection?: DraftSelection, editMode?: DraftEditMode, draftPath?: string | null, workspacePath?: string, pinnedPaths?: string[]): Promise<void>;
   stopAgent(sessionId: string): Promise<void>;
   onAgentEvent(callback: (event: AgentEvent) => void): () => void;
   onWorkspaceChanged(callback: () => void): () => void;

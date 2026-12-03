@@ -15,6 +15,7 @@ import type {
   ThinkingLevel,
   ThinkingLevelMap,
   UiPreferences,
+  WritingStyle,
 } from "../shared/types";
 import { catalogModel, fetchRemoteModelCatalog, isLocalEndpoint, normalizeThinkingMap } from "./model-catalog";
 
@@ -48,6 +49,30 @@ interface SavedSettingsV2 {
   ui: UiPreferences;
 }
 
+export const defaultWritingStyles: WritingStyle[] = [
+  {
+    id: "deep-opinion",
+    name: "深度观点",
+    platform: "微信公众号 · 深度专栏",
+    rules: "冷静克制，先给核心判断再展开论证。避免感叹号、廉价情绪词和空泛的“赋能/颠覆”表达。每段简短清晰，留出阅读呼吸感。",
+    referencePaths: [],
+  },
+  {
+    id: "quiet-essay",
+    name: "随笔散文",
+    platform: "专栏 · 个人随笔",
+    rules: "温和诚实，从具体细节或日常观察切入，不急于下结论。句式有长短节奏，避免说教感。",
+    referencePaths: [],
+  },
+  {
+    id: "short-note",
+    name: "短文笔记",
+    platform: "小红书 · 即刻短帖",
+    rules: "第一句直奔问题或反常识结论，信息密度高，用简洁分点呈现要点，去掉冗余铺垫。",
+    referencePaths: [],
+  },
+];
+
 export const defaultUiPreferences: UiPreferences = {
   language: "en",
   theme: "dark",
@@ -61,6 +86,8 @@ export const defaultUiPreferences: UiPreferences = {
   autoSaveMinutes: 10,
   showThinking: true,
   customInstructions: "",
+  styles: defaultWritingStyles,
+  activeStyleId: null,
 };
 
 const defaultProfile = (): SavedApiProfile => ({
@@ -141,6 +168,30 @@ function normalizeCatalog(models: RemoteModel[] | undefined): RemoteModel[] {
   return [...catalog.values()];
 }
 
+function normalizeStyles(raw: WritingStyle[] | undefined): WritingStyle[] {
+  if (!Array.isArray(raw)) return defaultWritingStyles.map((item) => ({ ...item, referencePaths: [...item.referencePaths] }));
+  const seen = new Set<string>();
+  const result: WritingStyle[] = [];
+  for (const item of raw) {
+    if (!item || typeof item !== "object") continue;
+    const id = typeof item.id === "string" && item.id.trim() ? item.id.trim().slice(0, 64) : randomUUID();
+    if (seen.has(id)) continue;
+    const name = typeof item.name === "string" ? item.name.trim().slice(0, 48) : "";
+    if (!name) continue;
+    seen.add(id);
+    result.push({
+      id,
+      name,
+      platform: typeof item.platform === "string" ? item.platform.trim().slice(0, 60) : "",
+      rules: typeof item.rules === "string" ? item.rules.trim().slice(0, 3000) : "",
+      referencePaths: Array.isArray(item.referencePaths)
+        ? [...new Set(item.referencePaths.filter((p): p is string => typeof p === "string" && Boolean(p.trim())).map((p) => p.trim()))].slice(0, 5)
+        : [],
+    });
+  }
+  return result.slice(0, 30);
+}
+
 function normalizeUi(partial?: Partial<UiPreferences>): UiPreferences {
   const merged = { ...defaultUiPreferences, ...(partial || {}) };
   const fontSize = Number(merged.editorFontSize);
@@ -148,6 +199,9 @@ function normalizeUi(partial?: Partial<UiPreferences>): UiPreferences {
   const titleModel = merged.sessionTitleModel;
   const lineHeight = Number(merged.editorLineHeight);
   const autoSave = Number(merged.autoSaveMinutes);
+  const styles = normalizeStyles(partial && "styles" in partial ? partial.styles : merged.styles);
+  const rawStyleId = typeof merged.activeStyleId === "string" ? merged.activeStyleId.trim() : null;
+  const activeStyleId = rawStyleId && styles.some((item) => item.id === rawStyleId) ? rawStyleId : null;
   return {
     language: merged.language === "zh" ? "zh" : "en",
     theme: merged.theme === "light" || merged.theme === "system" ? merged.theme : "dark",
@@ -163,6 +217,8 @@ function normalizeUi(partial?: Partial<UiPreferences>): UiPreferences {
     autoSaveMinutes: [0, 1, 5, 10].includes(autoSave) ? autoSave : defaultUiPreferences.autoSaveMinutes,
     showThinking: merged.showThinking !== false,
     customInstructions: typeof merged.customInstructions === "string" ? merged.customInstructions.slice(0, 4000) : "",
+    styles,
+    activeStyleId,
   };
 }
 
