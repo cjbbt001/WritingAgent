@@ -1,63 +1,65 @@
+中文版：[README.zh-CN.md](README.zh-CN.md)
+
 # Draft One
 
-**面向写作、内容创作与文稿生产的 Windows 桌面工作台。**
+**A Windows desktop workbench for writing, content creation, and manuscript production.**
 
-把散落的笔记、参考资料和旧文章变成下一份文稿的起点。Draft One 把本地 Markdown 文库、编辑器和写作 Agent 放在同一个应用里，适合写文章、策划内容、做调研和准备汇报文稿。
+Turn scattered notes, reference materials, and old articles into the starting point of your next manuscript. Draft One puts a local Markdown library, an editor, and a writing Agent in the same app — for writing articles, planning content, doing research, and preparing presentation manuscripts.
 
-![Draft One 在编辑器旁检索策划笔记并整理写作重点](artifacts/ui/readme-writing.png)
+![Draft One searching planning notes beside the editor and organizing writing points](artifacts/ui/readme-writing.png)
 
-*用虚构的社区读书会素材和模拟模型演示招募文案的写作流程。*
+*Using fictional community book-club material and a simulated model to demo the writing flow for a recruitment post.*
 
-## 从素材到成稿
+## From Material to Manuscript
 
-| 写作环节 | Draft One 能做什么 |
+| Writing stage | What Draft One does |
 | --- | --- |
-| 找素材 | 按标题、路径或全文搜索笔记、草稿和旧文章 |
-| 搭结构 | 让 Agent 阅读原文、整理要点、提出提纲，并用 Markdown 链接标注引用的素材 |
-| 写初稿 | 让 Agent 把内容写进 Markdown 草稿，在同一页面继续编辑 |
-| 改文稿 | 选中一段交给 Agent 润色，逐项审核修改，也可以切换为自动写入 |
-| 收成稿 | 通过「标记为已发布」把草稿归档到成稿区，供之后的文稿继续参考 |
+| Find material | Search notes, drafts, and old articles by title, path, or full text |
+| Build structure | Let the Agent read the source text, organize key points, propose an outline, and cite materials with Markdown links |
+| Write a first draft | Let the Agent write content into a Markdown draft and keep editing on the same page |
+| Revise the manuscript | Select a passage and hand it to the Agent for polishing, review edits one by one, or switch to auto-apply |
+| Collect the manuscript | Use "Mark as published" to archive a draft into the published area for future manuscripts to reference |
 
-## 核心功能
+## Core Features
 
-### 写作与对话同屏
+### Writing and conversation side by side
 
-左侧管理草稿和会话，中间写正文，右侧和 Agent 讨论。会话和草稿可以独立新建，打开的草稿和选中的文字可随消息提供给 Agent。编辑器支持 Markdown 表格、任务列表、粘贴图片、字数统计和保存状态。可用 `Ctrl+S` 手动保存，打开的文稿也会定时保存。
+Drafts and sessions on the left, the main text in the middle, discussion with the Agent on the right. Sessions and drafts can be created independently, and the open draft and selected text can be provided to the Agent along with messages. The editor supports Markdown tables, task lists, pasted images, word count, and save status. Save manually with `Ctrl+S`; open manuscripts are also auto-saved on a timer.
 
-### 在原文位置审核 AI 修改
+### Review AI edits in place
 
-可以让 Agent 润色选段、补充一节或重写整篇。**审核模式**在编辑器里展示改动，可逐项接受或拒绝。**自动写入模式**会直接应用修改。Agent 可以阅读文库里的三类文档，写入权限限于草稿区。应用会检查保存冲突，避免覆盖刚被其他编辑器改过的内容。
+Let the Agent polish a selected passage, add a section, or rewrite a whole article. **Review mode** shows the changes in the editor, so you can accept or reject them one by one. **Auto-apply mode** applies the changes directly. The Agent can read the three kinds of documents in the library, and write access is limited to the drafts area. The app checks for save conflicts to avoid overwriting content that was just changed in another editor.
 
-![草稿原文下方显示 Agent 的改写建议和审核按钮](artifacts/ui/readme-review.png)
+![Agent's rewrite suggestions and review buttons below the draft text](artifacts/ui/readme-review.png)
 
-### 把素材、草稿和成稿留在本地
+### Keep material, drafts, and published work local
 
-选一个普通文件夹作为工作区。素材放在 `library/` 下，可以用子文件夹整理。草稿放在 `library/drafts/`，成稿放在 `library/published/`。三类文档都可在文库中编辑、搜索和移动，也可以用 `Ctrl+K` 快速打开。成稿归档后，Agent 仍能在下一次写作中检索和引用它们。
+Pick an ordinary folder as your workspace. Materials go under `library/` and can be organized with subfolders. Drafts go in `library/drafts/`, published work in `library/published/`. All three kinds of documents can be edited, searched, and moved in the library, or opened quickly with `Ctrl+K`. After a manuscript is archived as published, the Agent can still retrieve and cite it in the next writing session.
 
-![本地文库展示素材分类和一份社区读书会策划笔记](artifacts/ui/readme-library.png)
+![The local library showing material categories and a community book-club planning note](artifacts/ui/readme-library.png)
 
-### 自选模型和思考级别
+### Choose your own model and thinking level
 
-支持 DeepSeek、OpenAI 兼容 API 和本机 Ollama。可以保存多套连接配置、测试连接、拉取模型列表或手填模型 ID，并在对话中切换模型。可用的思考级别取决于模型配置，回复会记录实际使用的模型与级别。
+Supports DeepSeek, OpenAI-compatible APIs, and local Ollama. Save multiple connection profiles, test connections, pull model lists or enter a model ID by hand, and switch models mid-conversation. Available thinking levels depend on the model configuration, and replies record the model and level actually used.
 
-文稿以普通 Markdown 文件保存在本地，API 密钥使用系统安全存储加密。调用远程模型时，本轮所需的草稿上下文和检索结果会发送给所选服务。
+Manuscripts are saved locally as plain Markdown files, and API keys are encrypted with the system secure storage. When calling a remote model, the draft context and retrieved results needed for the current round are sent to the selected service.
 
-## 快速开始
+## Quick Start
 
-在 Windows 上准备 Node.js 22.19 或更新版本，然后在仓库目录运行以下命令。
+On Windows, prepare Node.js 22.19 or newer, then run the following commands in the repository directory.
 
 ```powershell
 npm ci
 npm run dev
 ```
 
-首次启动时选择本地工作区。如果需要使用 Agent，在设置中添加模型连接并测试，然后打开草稿开始写作。
+On first launch, choose a local workspace. To use the Agent, add a model connection in Settings and test it, then open a draft and start writing.
 
-`npm test` 运行测试，`npm run build` 构建应用，`npm run package` 在本地 `release/` 生成 Windows 安装包。
+`npm test` runs the tests, `npm run build` builds the app, and `npm run package` generates a Windows installer in the local `release/` folder.
 
-## 进展与未完成内容
+## Progress and unfinished work
 
-- **当前进展** · Windows 桌面原型已跑通素材检索、草稿生成、原位审核和成稿归档。支持中文界面、本地文稿管理、自定义模型和 Windows 安装包构建。
-- **待完成** · 更强的素材检索与排序、可复用的写作风格配置、多平台内容导出，以及 GitHub Release 下载入口。
+- **Current progress** · The Windows desktop prototype already runs material retrieval, draft generation, in-place review, and published archiving. It supports a Chinese UI, local manuscript management, custom models, and building a Windows installer.
+- **To do** · Stronger material retrieval and ranking, reusable writing-style profiles, multi-platform content export, and a GitHub Release download entry.
 
-项目使用 Electron、React、TypeScript、Milkdown 和 Pi TypeScript SDK。
+The project uses Electron, React, TypeScript, Milkdown, and the Pi TypeScript SDK.
