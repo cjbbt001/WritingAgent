@@ -153,6 +153,46 @@ describe("Markdown workspace", () => {
     expect(matches[0].path).toBe(captured.path);
     expect(matches[0].matchSnippet).toContain("干扰");
   });
+
+  it("caches 300+ documents in memory and performs incremental updates on file changes", async () => {
+    const fsPromises = (await import("node:fs")).promises;
+    await Promise.all(
+      Array.from({ length: 320 }, (_, i) => {
+        const dir = i % 3 === 0 ? workspace.libraryPath : i % 3 === 1 ? workspace.draftsPath : workspace.publishedPath;
+        return writeFile(
+          path.join(dir, `note-${i}.md`),
+          `# Note ${i}\n\n${i === 250 ? "Unique lighthouse beacon phrase" : i === 0 ? "Deleted phantom phrase" : `Routine entry number ${i}`}.\n`,
+          "utf8",
+        );
+      }),
+    );
+
+    const firstHits = await searchMarkdown(workspace, "lighthouse", "drafts");
+    expect(firstHits).toHaveLength(1);
+    expect(firstHits[0].title).toBe("note-250");
+
+    const spy = vi.spyOn(fsPromises, "readFile");
+    try {
+      const cachedHits = await searchMarkdown(workspace, "lighthouse", "drafts");
+      expect(cachedHits).toHaveLength(1);
+      const libHits = await searchLibrary(workspace, "Routine");
+      expect(libHits.length).toBeGreaterThan(0);
+      expect(spy).not.toHaveBeenCalled();
+
+      // Modify one file and delete another; only the modified file should be re-read.
+      const modifiedPath = path.join(workspace.draftsPath, "note-250.md");
+      await writeFile(modifiedPath, "# Note 250\n\nUpdated harbor lantern phrase.\n", "utf8");
+      await rm(path.join(workspace.libraryPath, "note-0.md"));
+
+      const updatedHits = await searchMarkdown(workspace, "harbor lantern", "drafts");
+      expect(updatedHits).toHaveLength(1);
+      expect(spy).toHaveBeenCalledTimes(1);
+      expect((await searchMarkdown(workspace, "lighthouse", "drafts"))).toHaveLength(0);
+      expect((await searchMarkdown(workspace, "phantom", "library"))).toHaveLength(0);
+    } finally {
+      spy.mockRestore();
+    }
+  });
 });
 
 afterAll(async () => { await rm(userData, { recursive: true, force: true }); });

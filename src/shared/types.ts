@@ -1,9 +1,12 @@
+import type { LoadedPluginSummary } from "./plugin-types";
+
 export type AppMode = "studio" | "writing" | "library";
 export type AppLanguage = "en" | "zh";
 export type AppTheme = "dark" | "light" | "system";
 export type EditorWidth = "narrow" | "medium" | "wide";
 export type DraftEditMode = "review" | "auto";
 export type DraftStage = "idea" | "drafting" | "review" | "ready";
+export type SnapshotReason = "manual" | "pre-ai" | "pre-restore" | "publish" | "autosave";
 export type ExportTheme = "paper" | "charcoal" | "sage";
 export type LibrarySort = "modified" | "title" | "words";
 
@@ -12,6 +15,7 @@ export interface DocumentMeta {
   tags?: string[];
   targetWords?: number;
   platform?: string;
+  style?: string;
 }
 
 export interface WritingStyle {
@@ -19,7 +23,22 @@ export interface WritingStyle {
   name: string;
   platform: string;
   rules: string;
+  forbiddenWords?: string[];
   referencePaths: string[];
+}
+
+export interface DocumentSnapshotSummary {
+  id: string;
+  path: string;
+  createdAt: number;
+  reason: SnapshotReason;
+  wordCount: number;
+  contentHash: string;
+  summary?: string;
+}
+
+export interface DocumentSnapshot extends DocumentSnapshotSummary {
+  content: string;
 }
 
 export interface WorkspaceInfo {
@@ -40,8 +59,11 @@ export interface MarkdownFile {
   stage?: DraftStage;
   targetWords?: number;
   platform?: string;
+  style?: string;
   wordCount?: number;
   matchSnippet?: string;
+  readOnly?: boolean;
+  sourceLabel?: string;
 }
 
 export type ThinkingLevel = "off" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max";
@@ -167,6 +189,10 @@ export interface DraftChange {
   from: number;
   to: number;
   text: string;
+  originalText?: string;
+  beforeContext?: string;
+  afterContext?: string;
+  stale?: boolean;
 }
 
 export interface DraftReviewResult {
@@ -195,9 +221,17 @@ export interface AgentMessage {
   thinkingLevel?: ThinkingLevel;
 }
 
+export interface StyleFeedbackInput {
+  kind: "rejected" | "edited-after-accept";
+  originalText?: string;
+  aiText: string;
+  userText?: string;
+}
+
 export interface DraftOneApi {
   getWorkspace(): Promise<WorkspaceInfo | null>;
   chooseWorkspace(): Promise<WorkspaceInfo | null>;
+  chooseDirectory(): Promise<string | null>;
   listMarkdown(): Promise<MarkdownFile[]>;
   searchMarkdown(query: string, collection: MarkdownFile["collection"]): Promise<MarkdownFile[]>;
   readMarkdown(path: string): Promise<string>;
@@ -205,7 +239,10 @@ export interface DraftOneApi {
   createMarkdown(title: string, collection: MarkdownFile["collection"]): Promise<MarkdownFile>;
   quickCapture(text: string, tags?: string[]): Promise<MarkdownFile>;
   updateDocumentMeta(path: string, patch: Partial<DocumentMeta>): Promise<{ file: MarkdownFile; content: string }>;
-  saveMarkdown(path: string, content: string, expectedContent?: string): Promise<MarkdownFile>;
+  saveMarkdown(path: string, content: string, expectedContent?: string, reason?: SnapshotReason): Promise<MarkdownFile>;
+  listSnapshots(path: string): Promise<DocumentSnapshotSummary[]>;
+  readSnapshot(path: string, snapshotId: string): Promise<DocumentSnapshot>;
+  restoreSnapshot(path: string, snapshotId: string, currentContent?: string): Promise<{ file: MarkdownFile; content: string }>;
   moveMarkdown(path: string, collection: MarkdownFile["collection"]): Promise<MarkdownFile>;
   saveDraft(path: string, content: string, expectedContent?: string): Promise<void>;
   deleteMarkdown(path: string): Promise<void>;
@@ -239,6 +276,26 @@ export interface DraftOneApi {
   stopAgent(sessionId: string): Promise<void>;
   onAgentEvent(callback: (event: AgentEvent) => void): () => void;
   onWorkspaceChanged(callback: () => void): () => void;
+  listPlugins(): Promise<LoadedPluginSummary[]>;
+  setPluginEnabled(pluginId: string, enabled: boolean): Promise<LoadedPluginSummary[]>;
+  savePluginConfig(pluginId: string, config: Record<string, unknown>): Promise<LoadedPluginSummary[]>;
+  reloadPlugins(): Promise<LoadedPluginSummary[]>;
+  openPluginsFolder(): Promise<string>;
+  saveWorkspaceStyles(styles: WritingStyle[], activeStyleId: string | null): Promise<LoadedPluginSummary[]>;
+  extractStyleFromSamples(samplePaths: string[], nameHint?: string): Promise<WritingStyle>;
+  learnStyleFeedback(styleId: string, feedback: StyleFeedbackInput): Promise<{ rule: string; forbiddenWords: string[]; plugins: LoadedPluginSummary[] }>;
+  generateTopicBrief(days?: number): Promise<TopicBriefCard[]>;
+  createIdeaFromBrief(card: TopicBriefCard): Promise<{ file: MarkdownFile; pinnedPaths: string[] }>;
+  deriveChannelContent(promptTemplate: string, draftMarkdown: string): Promise<string>;
+  exportPngCards(defaultBaseName: string, dataUrls: string[]): Promise<string | null>;
+  onPluginsChanged(callback: () => void): () => void;
+}
+
+export interface TopicBriefCard {
+  title: string;
+  angle: string;
+  outline: string[];
+  sourcePaths: string[];
 }
 
 declare global {

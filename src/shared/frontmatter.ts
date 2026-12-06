@@ -76,6 +76,9 @@ export function parseFrontmatter(raw: string): ParsedDocument {
     } else if (key === "platform") {
       const cleaned = unquote(value);
       if (cleaned) meta.platform = cleaned.slice(0, 40);
+    } else if (key === "style") {
+      const cleaned = unquote(value);
+      if (cleaned) meta.style = cleaned.slice(0, 60);
     } else if (key === "targetWords" || key === "target_words") {
       const parsed = Number(unquote(value));
       if (Number.isFinite(parsed) && parsed > 0) meta.targetWords = Math.min(200000, Math.round(parsed));
@@ -115,6 +118,9 @@ export function serializeFrontmatter(meta: DocumentMeta): string {
   if (meta.platform?.trim()) {
     lines.push(`platform: ${formatScalar(meta.platform.trim().slice(0, 40))}`);
   }
+  if (meta.style?.trim()) {
+    lines.push(`style: ${formatScalar(meta.style.trim().slice(0, 60))}`);
+  }
   if (!lines.length) return "";
   return `---\n${lines.join("\n")}\n---\n\n`;
 }
@@ -126,6 +132,7 @@ export function withFrontmatter(raw: string, patch: Partial<DocumentMeta>): stri
   if ("tags" in patch) next.tags = normalizeTags(patch.tags);
   if ("targetWords" in patch) next.targetWords = patch.targetWords && patch.targetWords > 0 ? Math.round(patch.targetWords) : undefined;
   if ("platform" in patch) next.platform = patch.platform?.trim() || undefined;
+  if ("style" in patch) next.style = patch.style?.trim() || undefined;
   const header = serializeFrontmatter(next);
   const body = parsed.body;
   return header ? `${header}${body}` : body;

@@ -1,0 +1,53 @@
+{
+  "id": "channel-distributors",
+  "name": "Channel Distributors & Export",
+  "version": "1.0.0",
+  "description": "Styled HTML/WeChat rich-text themes and multi-platform adaptation prompts.",
+  "permissions": ["read:library", "register:exporter"],
+  "contributes": {
+    "exporters": [
+      {
+        "id": "paper",
+        "name": "Paper Ink",
+        "kind": "html-theme",
+        "themeId": "paper"
+      },
+      {
+        "id": "charcoal",
+        "name": "Editorial Charcoal",
+        "kind": "html-theme",
+        "themeId": "charcoal"
+      },
+      {
+        "id": "sage",
+        "name": "Quiet Sage",
+        "kind": "html-theme",
+        "themeId": "sage"
+      },
+      {
+        "id": "wechat",
+        "name": "WeChat titles & summary",
+        "kind": "agent-prompt",
+        "promptFile": "exporters/wechat.md"
+      },
+      {
+        "id": "xiaohongshu",
+        "name": "Xiaohongshu cards",
+        "kind": "card-splitter",
+        "promptFile": "exporters/xiaohongshu.md"
+      },
+      {
+        "id": "douyin-prose",
+        "name": "Douyin prose pacing",
+        "kind": "prose-pacing",
+        "promptFile": "exporters/douyin-prose.md"
+      },
+      {
+        "id": "thread",
+        "name": "Short thread",
+        "kind": "agent-prompt",
+        "promptFile": "exporters/thread.md"
+      }
+    ]
+  }
+}

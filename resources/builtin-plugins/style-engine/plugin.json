@@ -1,0 +1,10 @@
+{
+  "id": "style-engine",
+  "name": "Personal Style Engine",
+  "version": "1.0.0",
+  "description": "Declarative Markdown style cards, voice rules, and reference sample injection.",
+  "permissions": ["read:library", "register:style"],
+  "contributes": {
+    "stylesDir": "styles"
+  }
+}

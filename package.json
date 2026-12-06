@@ -54,6 +54,10 @@
       {
         "from": "resources/icon.png",
         "to": "icon.png"
+      },
+      {
+        "from": "resources/builtin-plugins",
+        "to": "builtin-plugins"
       }
     ],
     "win": {

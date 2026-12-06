@@ -10,7 +10,7 @@ import {
   Settings,
 } from "lucide-react";
 import type { AppMode, ChatSessionSummary, LibrarySort, MarkdownFile, WritingStyle } from "../shared/types";
-import type { StudioFilter } from "./StudioView";
+import type { StudioFilter } from "./plugins/studio-kanban/StudioView";
 import { FileTree } from "./FileTree";
 import { formatCompactCount } from "./document";
 import { useLanguage } from "./i18n";
@@ -28,6 +28,8 @@ function RowDate({ value }: { value: number }) {
 interface Props {
   workspacePath: string;
   mode: AppMode;
+  studioEnabled?: boolean;
+  stylePluginEnabled?: boolean;
   studioFilter: StudioFilter;
   setStudioFilter: (filter: StudioFilter) => void;
   styles: WritingStyle[];
@@ -64,6 +66,8 @@ interface Props {
 export function WorkspaceSidebar({
   workspacePath,
   mode,
+  studioEnabled = true,
+  stylePluginEnabled = true,
   studioFilter,
   setStudioFilter,
   styles,
@@ -111,15 +115,17 @@ export function WorkspaceSidebar({
           {mode === "studio" ? t("Studio") : mode === "writing" ? t("Writing") : t("Library")}
         </span>
         <div className="mode-segmented" role="group" aria-label={t("Workspace mode")}>
-          <button
-            type="button"
-            className={`segment-button ${mode === "studio" ? "selected" : ""}`}
-            aria-label={t("Studio mode")}
-            aria-pressed={mode === "studio"}
-            onClick={() => void switchMode("studio")}
-          >
-            {t("Studio")}
-          </button>
+          {studioEnabled && (
+            <button
+              type="button"
+              className={`segment-button ${mode === "studio" ? "selected" : ""}`}
+              aria-label={t("Studio mode")}
+              aria-pressed={mode === "studio"}
+              onClick={() => void switchMode("studio")}
+            >
+              {t("Studio")}
+            </button>
+          )}
           <button
             type="button"
             className={`segment-button ${mode === "writing" ? "selected" : ""}`}
@@ -162,23 +168,27 @@ export function WorkspaceSidebar({
               </button>
             ))}
           </div>
-          <div className="sidebar-section-label">{t("Writing styles")}</div>
-          <div className="sidebar-list">
-            {styles.map((style) => (
-              <button
-                key={style.id}
-                type="button"
-                className={`sidebar-row ${activeStyleId === style.id ? "selected" : ""}`}
-                onClick={() => onSelectStyle(activeStyleId === style.id ? null : style.id)}
-              >
-                <span>{style.name}</span>
-                {style.platform && <em className="sidebar-row-meta" aria-hidden="true">{style.platform.split(/[·\s]/)[0]}</em>}
-              </button>
-            ))}
-            <button type="button" className="sidebar-row muted-action" onClick={onOpenStyles}>
-              <span>+ {t("Style presets")}</span>
-            </button>
-          </div>
+          {stylePluginEnabled && (
+            <>
+              <div className="sidebar-section-label">{t("Writing styles")}</div>
+              <div className="sidebar-list">
+                {styles.map((style) => (
+                  <button
+                    key={style.id}
+                    type="button"
+                    className={`sidebar-row ${activeStyleId === style.id ? "selected" : ""}`}
+                    onClick={() => onSelectStyle(activeStyleId === style.id ? null : style.id)}
+                  >
+                    <span>{style.name}</span>
+                    {style.platform && <em className="sidebar-row-meta" aria-hidden="true">{style.platform.split(/[·\s]/)[0]}</em>}
+                  </button>
+                ))}
+                <button type="button" className="sidebar-row muted-action" onClick={onOpenStyles}>
+                  <span>+ {t("Style presets")}</span>
+                </button>
+              </div>
+            </>
+          )}
         </>
       ) : mode === "writing" ? (
         <>

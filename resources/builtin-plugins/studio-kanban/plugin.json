@@ -1,0 +1,17 @@
+{
+  "id": "studio-kanban",
+  "name": "Studio Kanban",
+  "version": "1.0.0",
+  "description": "Four-stage content pipeline board and fleeting quick capture bar.",
+  "permissions": ["read:library", "register:view"],
+  "contributes": {
+    "views": [
+      {
+        "id": "studio",
+        "label": "Studio",
+        "slot": "workspace-mode",
+        "componentKey": "studio-kanban"
+      }
+    ]
+  }
+}

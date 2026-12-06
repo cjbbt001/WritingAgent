@@ -1,10 +1,15 @@
 import { app, shell } from "electron";
 import { promises as fs } from "node:fs";
 import path from "node:path";
-import type { DocumentMeta, MarkdownFile, WorkspaceInfo } from "../shared/types";
+import type { DocumentMeta, MarkdownFile, SnapshotReason, WorkspaceInfo } from "../shared/types";
 import { countDocumentWords, normalizeTags, parseFrontmatter, serializeFrontmatter, stripFrontmatter, withFrontmatter } from "../shared/frontmatter";
+import { listSnapshots, migrateHistory, recordSnapshot } from "./history";
 
 const workspaceStatePath = () => path.join(app.getPath("userData"), "workspace.json");
+
+export function isExternalDocumentPath(relativePath: string): boolean {
+  return relativePath.replace(/\\/g, "/").replace(/^\/+/, "").startsWith("@external/");
+}
 
 export async function getWorkspace(): Promise<WorkspaceInfo | null> {
   try {
@@ -71,43 +76,115 @@ async function resolveDraftPath(workspace: WorkspaceInfo, relativePath: string):
   return target;
 }
 
-async function walkMarkdown(root: string, base = root): Promise<MarkdownFile[]> {
-  const entries = await fs.readdir(root, { withFileTypes: true });
-  const files: MarkdownFile[] = [];
-  for (const entry of entries) {
-    if (entry.name.startsWith(".")) continue;
-    const absolute = path.join(root, entry.name);
-    if (entry.isDirectory()) {
-      files.push(...await walkMarkdown(absolute, base));
-    } else if (entry.isFile() && entry.name.toLowerCase().endsWith(".md")) {
-      const [content, stat] = await Promise.all([fs.readFile(absolute, "utf8"), fs.stat(absolute)]);
-      const parsed = parseFrontmatter(content);
-      const title = path.basename(entry.name, path.extname(entry.name));
-      const excerpt = parsed.body.replace(/^#+\s+/gm, "").replace(/[`*_\[\]()!>]/g, "").replace(/\s+/g, " ").trim().slice(0, 180);
-      const relative = path.relative(base, absolute).split(path.sep).join("/");
-      const topLevel = relative.split("/")[0];
-      const collection = topLevel === "drafts" ? "drafts" : topLevel === "published" ? "published" : "library";
-      const wordCount = countDocumentWords(content);
-      files.push({
-        path: relative,
-        name: entry.name,
-        title,
-        excerpt,
-        modifiedAt: stat.mtimeMs,
-        collection,
-        ...(parsed.meta.tags?.length ? { tags: parsed.meta.tags } : {}),
-        ...(parsed.meta.stage ? { stage: parsed.meta.stage } : {}),
-        ...(parsed.meta.targetWords ? { targetWords: parsed.meta.targetWords } : {}),
-        ...(parsed.meta.platform ? { platform: parsed.meta.platform } : {}),
-        wordCount,
-      });
+interface IndexedDocument {
+  mtimeNs: bigint;
+  size: bigint;
+  file: MarkdownFile;
+  content: string;
+  lowerTitle: string;
+  lowerPath: string;
+  lowerTags: string;
+  lowerBody: string;
+  lowerHeadings: string;
+}
+
+const workspaceIndexes = new Map<string, Map<string, IndexedDocument>>();
+
+export async function invalidateWorkspaceIndex(workspace: WorkspaceInfo, relativePath?: string): Promise<void> {
+  const realLibrary = await fs.realpath(workspace.libraryPath).catch(() => path.resolve(workspace.libraryPath));
+  if (!relativePath) {
+    workspaceIndexes.delete(realLibrary);
+    return;
+  }
+  const cache = workspaceIndexes.get(realLibrary);
+  cache?.delete(relativePath.replace(/\\/g, "/"));
+}
+
+function buildIndexedDocument(
+  relative: string,
+  name: string,
+  content: string,
+  mtimeMs: number,
+  mtimeNs: bigint,
+  size: bigint,
+): IndexedDocument {
+  const parsed = parseFrontmatter(content);
+  const title = path.basename(name, path.extname(name));
+  const excerpt = parsed.body.replace(/^#+\s+/gm, "").replace(/[`*_\[\]()!>]/g, "").replace(/\s+/g, " ").trim().slice(0, 180);
+  const topLevel = relative.split("/")[0];
+  const collection = topLevel === "drafts" ? "drafts" : topLevel === "published" ? "published" : "library";
+  const wordCount = countDocumentWords(content);
+  const file: MarkdownFile = {
+    path: relative,
+    name,
+    title,
+    excerpt,
+    modifiedAt: mtimeMs,
+    collection,
+    ...(parsed.meta.tags?.length ? { tags: parsed.meta.tags } : {}),
+    ...(parsed.meta.stage ? { stage: parsed.meta.stage } : {}),
+    ...(parsed.meta.targetWords ? { targetWords: parsed.meta.targetWords } : {}),
+    ...(parsed.meta.platform ? { platform: parsed.meta.platform } : {}),
+    ...(parsed.meta.style ? { style: parsed.meta.style } : {}),
+    wordCount,
+  };
+  const lowerBody = parsed.body.toLocaleLowerCase();
+  return {
+    mtimeNs,
+    size,
+    file,
+    content,
+    lowerTitle: title.toLocaleLowerCase(),
+    lowerPath: relative.toLocaleLowerCase(),
+    lowerTags: (file.tags || []).map((tag) => tag.toLocaleLowerCase()).join(" "),
+    lowerBody,
+    lowerHeadings: (lowerBody.match(/^#+\s+.+$/gm) || []).join("\n"),
+  };
+}
+
+async function syncWorkspaceIndex(workspace: WorkspaceInfo): Promise<Map<string, IndexedDocument>> {
+  const realLibrary = await fs.realpath(workspace.libraryPath);
+  let cache = workspaceIndexes.get(realLibrary);
+  if (!cache) {
+    cache = new Map();
+    workspaceIndexes.set(realLibrary, cache);
+  }
+  const seen = new Set<string>();
+
+  async function walk(root: string): Promise<void> {
+    const entries = await fs.readdir(root, { withFileTypes: true });
+    for (const entry of entries) {
+      if (entry.name.startsWith(".")) continue;
+      const absolute = path.join(root, entry.name);
+      if (entry.isDirectory()) {
+        await walk(absolute);
+      } else if (entry.isFile() && entry.name.toLowerCase().endsWith(".md")) {
+        const relative = path.relative(realLibrary, absolute).split(path.sep).join("/");
+        seen.add(relative);
+        const stat = await fs.stat(absolute, { bigint: true });
+        const existing = cache!.get(relative);
+        if (existing && existing.mtimeNs === stat.mtimeNs && existing.size === stat.size) {
+          continue;
+        }
+        const content = await fs.readFile(absolute, "utf8");
+        cache!.set(
+          relative,
+          buildIndexedDocument(relative, entry.name, content, Number(stat.mtimeMs), stat.mtimeNs, stat.size),
+        );
+      }
     }
   }
-  return files;
+
+  await walk(realLibrary);
+  for (const key of cache.keys()) {
+    if (!seen.has(key)) cache.delete(key);
+  }
+  return cache;
 }
 
 export async function listMarkdown(workspace: WorkspaceInfo): Promise<MarkdownFile[]> {
-  return (await walkMarkdown(workspace.libraryPath)).sort((a, b) => b.modifiedAt - a.modifiedAt);
+  const index = await syncWorkspaceIndex(workspace);
+  return [...index.values()].map((entry) => entry.file).sort((a, b) => b.modifiedAt - a.modifiedAt);
 }
 
 function extractMatchSnippet(raw: string, terms: string[]): string | undefined {
@@ -133,12 +210,8 @@ function extractMatchSnippet(raw: string, terms: string[]): string | undefined {
   return `${prefix}${plain.slice(start, end).trim()}${suffix}`;
 }
 
-function scoreDocument(file: MarkdownFile, content: string, needle: string, terms: string[]): number {
-  const title = file.title.toLocaleLowerCase();
-  const filePath = file.path.toLocaleLowerCase();
-  const tagsText = (file.tags || []).map((tag) => tag.toLocaleLowerCase()).join(" ");
-  const body = stripFrontmatter(content).toLocaleLowerCase();
-  const headings = (body.match(/^#+\s+.+$/gm) || []).join("\n");
+function scoreDocument(doc: IndexedDocument, needle: string, terms: string[]): number {
+  const { lowerTitle: title, lowerPath: filePath, lowerTags: tagsText, lowerBody: body, lowerHeadings: headings } = doc;
   const haystack = `${title}\n${filePath}\n${tagsText}\n${body}`;
   if (!terms.every((term) => haystack.includes(term))) return -1;
 
@@ -168,15 +241,15 @@ function scoreDocument(file: MarkdownFile, content: string, needle: string, term
 
 export async function searchMarkdown(workspace: WorkspaceInfo, query: string, collection: MarkdownFile["collection"]): Promise<MarkdownFile[]> {
   const needle = query.trim().toLocaleLowerCase();
-  const files = (await listMarkdown(workspace)).filter((file) => file.collection === collection);
-  if (!needle) return files;
+  const index = await syncWorkspaceIndex(workspace);
+  const docs = [...index.values()].filter((doc) => doc.file.collection === collection);
+  if (!needle) return docs.map((doc) => doc.file).sort((a, b) => b.modifiedAt - a.modifiedAt);
   const terms = needle.split(/\s+/).filter(Boolean);
   const scored: Array<{ file: MarkdownFile; score: number }> = [];
-  for (const file of files) {
-    const content = await readMarkdown(workspace, file.path);
-    const score = scoreDocument(file, content, needle, terms);
+  for (const doc of docs) {
+    const score = scoreDocument(doc, needle, terms);
     if (score >= 0) {
-      scored.push({ file: { ...file, matchSnippet: extractMatchSnippet(content, terms) }, score });
+      scored.push({ file: { ...doc.file, matchSnippet: extractMatchSnippet(doc.content, terms) }, score });
     }
   }
   return scored
@@ -217,7 +290,17 @@ export async function createMarkdown(workspace: WorkspaceInfo, title: string, co
   return (await listMarkdown(workspace)).find((file) => path.join(workspace.libraryPath, file.path) === target)!;
 }
 
-export async function saveMarkdown(workspace: WorkspaceInfo, relativePath: string, content: string, expectedContent?: string, collection?: "drafts"): Promise<MarkdownFile> {
+export async function saveMarkdown(
+  workspace: WorkspaceInfo,
+  relativePath: string,
+  content: string,
+  expectedContent?: string,
+  collection?: "drafts",
+  reason: SnapshotReason = "manual",
+): Promise<MarkdownFile> {
+  if (isExternalDocumentPath(relativePath)) {
+    throw new Error("External source documents are read-only.");
+  }
   const source = collection === "drafts"
     ? await resolveDraftPath(workspace, relativePath)
     : await resolveLibraryPath(workspace, relativePath);
@@ -238,7 +321,23 @@ export async function saveMarkdown(workspace: WorkspaceInfo, relativePath: strin
     if (source !== destination && !caseOnly) await fs.unlink(destination).catch(() => {});
     throw error;
   }
-  return (await listMarkdown(workspace)).find((file) => path.join(workspace.libraryPath, file.path) === destination)!;
+  const saved = (await (async () => {
+    await invalidateWorkspaceIndex(workspace, relativePath);
+    return listMarkdown(workspace);
+  })()).find((file) => path.join(workspace.libraryPath, file.path) === destination)!;
+  if (previous !== content) {
+    const existing = await listSnapshots(workspace, relativePath);
+    if (!existing.length) {
+      await recordSnapshot(workspace, relativePath, previous, "autosave");
+    }
+    if (saved.path !== relativePath) {
+      await migrateHistory(workspace, relativePath, saved.path);
+    }
+    await recordSnapshot(workspace, saved.path, content, reason);
+  } else if (saved.path !== relativePath) {
+    await migrateHistory(workspace, relativePath, saved.path);
+  }
+  return saved;
 }
 
 async function moveWithAssetLinks(workspace: WorkspaceInfo, sourcePath: string, destinationPath: string): Promise<void> {
@@ -268,6 +367,7 @@ async function moveWithAssetLinks(workspace: WorkspaceInfo, sourcePath: string, 
 }
 
 export async function moveMarkdown(workspace: WorkspaceInfo, relativePath: string, collection: MarkdownFile["collection"]): Promise<MarkdownFile> {
+  if (isExternalDocumentPath(relativePath)) throw new Error("External source documents are read-only.");
   if (!["library", "drafts", "published"].includes(collection)) throw new Error("Unknown collection.");
   const source = await resolveLibraryPath(workspace, relativePath);
   if (!source.toLowerCase().endsWith(".md")) throw new Error("Only Markdown files can be moved.");
@@ -275,26 +375,33 @@ export async function moveMarkdown(workspace: WorkspaceInfo, relativePath: strin
   if (path.dirname(source) === directory) return (await listMarkdown(workspace)).find((file) => file.path === relativePath)!;
   const destination = await unusedPath(directory, path.basename(source, path.extname(source)));
   await moveWithAssetLinks(workspace, source, destination);
-  return (await listMarkdown(workspace)).find((file) => path.join(workspace.libraryPath, file.path) === destination)!;
+  const moved = (await listMarkdown(workspace)).find((file) => path.join(workspace.libraryPath, file.path) === destination)!;
+  if (moved.path !== relativePath) await migrateHistory(workspace, relativePath, moved.path);
+  return moved;
 }
 
 export async function saveDraft(workspace: WorkspaceInfo, relativePath: string, content: string, expectedContent?: string): Promise<void> {
+  if (isExternalDocumentPath(relativePath)) throw new Error("External source documents are read-only.");
   const target = await resolveDraftPath(workspace, relativePath);
   if (expectedContent !== undefined && await fs.readFile(target, "utf8") !== expectedContent) {
     throw new Error("This draft changed outside the editor. Reload it before saving to avoid overwriting changes.");
   }
   await fs.writeFile(target, content, "utf8");
+  await invalidateWorkspaceIndex(workspace, relativePath);
 }
 
 export async function deleteMarkdown(workspace: WorkspaceInfo, relativePath: string): Promise<void> {
+  if (isExternalDocumentPath(relativePath)) throw new Error("External source documents are read-only.");
   const target = await resolveLibraryPath(workspace, relativePath);
   if (!target.toLowerCase().endsWith(".md")) throw new Error("Only Markdown files can be deleted.");
   const stat = await fs.stat(target);
   if (!stat.isFile()) throw new Error("Only Markdown files can be deleted.");
   await shell.trashItem(target);
+  await invalidateWorkspaceIndex(workspace, relativePath);
 }
 
 export async function renameMarkdown(workspace: WorkspaceInfo, relativePath: string, name: string): Promise<MarkdownFile> {
+  if (isExternalDocumentPath(relativePath)) throw new Error("External source documents are read-only.");
   const source = await resolveLibraryPath(workspace, relativePath);
   if (!source.toLowerCase().endsWith(".md")) throw new Error("Only Markdown files can be renamed.");
   const fileName = `${safeSlug(name.replace(/\.md$/i, ""))}.md`;
@@ -304,10 +411,13 @@ export async function renameMarkdown(workspace: WorkspaceInfo, relativePath: str
     catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error; }
     await fs.rename(source, destination);
   }
-  return (await listMarkdown(workspace)).find((file) => path.join(workspace.libraryPath, file.path) === destination)!;
+  const renamed = (await listMarkdown(workspace)).find((file) => path.join(workspace.libraryPath, file.path) === destination)!;
+  if (renamed.path !== relativePath) await migrateHistory(workspace, relativePath, renamed.path);
+  return renamed;
 }
 
 export async function publishDraft(workspace: WorkspaceInfo, relativePath: string): Promise<MarkdownFile> {
+  if (isExternalDocumentPath(relativePath)) throw new Error("External source documents are read-only.");
   const realDrafts = await requireCollectionDirectory(workspace, "drafts");
   await requireCollectionDirectory(workspace, "published");
   const source = await resolveLibraryPath(workspace, relativePath);
@@ -316,20 +426,23 @@ export async function publishDraft(workspace: WorkspaceInfo, relativePath: strin
   }
   const destination = await unusedPath(workspace.publishedPath, path.basename(source, ".md"));
   await moveWithAssetLinks(workspace, source, destination);
-  return (await listMarkdown(workspace)).find((file) => path.join(workspace.libraryPath, file.path) === destination)!;
+  const published = (await listMarkdown(workspace)).find((file) => path.join(workspace.libraryPath, file.path) === destination)!;
+  if (published.path !== relativePath) await migrateHistory(workspace, relativePath, published.path);
+  await recordSnapshot(workspace, published.path, await fs.readFile(destination, "utf8"), "publish");
+  return published;
 }
 
 export async function searchLibrary(workspace: WorkspaceInfo, query: string, collection?: MarkdownFile["collection"]): Promise<MarkdownFile[]> {
   const needle = query.trim().toLocaleLowerCase();
   if (!needle) return [];
   const terms = needle.split(/\s+/).filter(Boolean);
+  const index = await syncWorkspaceIndex(workspace);
   const results: { file: MarkdownFile; score: number }[] = [];
-  for (const file of await listMarkdown(workspace)) {
-    if (collection && file.collection !== collection) continue;
-    const content = await readMarkdown(workspace, file.path);
-    const score = scoreDocument(file, content, needle, terms);
+  for (const doc of index.values()) {
+    if (collection && doc.file.collection !== collection) continue;
+    const score = scoreDocument(doc, needle, terms);
     if (score >= 0) {
-      results.push({ file: { ...file, matchSnippet: extractMatchSnippet(content, terms) }, score });
+      results.push({ file: { ...doc.file, matchSnippet: extractMatchSnippet(doc.content, terms) }, score });
     }
   }
   return results
@@ -358,12 +471,14 @@ export async function updateDocumentMeta(
   relativePath: string,
   patch: Partial<DocumentMeta>,
 ): Promise<{ file: MarkdownFile; content: string }> {
+  if (isExternalDocumentPath(relativePath)) throw new Error("External source documents are read-only.");
   const source = await resolveLibraryPath(workspace, relativePath);
   if (!source.toLowerCase().endsWith(".md")) throw new Error("Only Markdown files can be updated.");
   const previous = await fs.readFile(source, "utf8");
   const updated = withFrontmatter(previous, patch);
   if (updated !== previous) {
     await fs.writeFile(source, updated, "utf8");
+    await invalidateWorkspaceIndex(workspace, relativePath);
   }
   const file = (await listMarkdown(workspace)).find((item) => path.join(workspace.libraryPath, item.path) === source)!;
   return { file, content: updated };

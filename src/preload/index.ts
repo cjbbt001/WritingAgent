@@ -4,6 +4,7 @@ import type { AgentEvent, AppSettings, ChatSessionSummary, MarkdownFile, SavePro
 const api: DraftOneApi = {
   getWorkspace: () => ipcRenderer.invoke("workspace:get") as Promise<WorkspaceInfo | null>,
   chooseWorkspace: () => ipcRenderer.invoke("workspace:choose") as Promise<WorkspaceInfo | null>,
+  chooseDirectory: () => ipcRenderer.invoke("dialog:choose-directory") as Promise<string | null>,
   listMarkdown: () => ipcRenderer.invoke("library:list") as Promise<MarkdownFile[]>,
   searchMarkdown: (query, collection) => ipcRenderer.invoke("library:search", query, collection) as Promise<MarkdownFile[]>,
   readMarkdown: (filePath) => ipcRenderer.invoke("library:read", filePath) as Promise<string>,
@@ -11,7 +12,10 @@ const api: DraftOneApi = {
   createMarkdown: (title, collection) => ipcRenderer.invoke("library:create", title, collection),
   quickCapture: (text, tags) => ipcRenderer.invoke("library:quick-capture", text, tags) as Promise<MarkdownFile>,
   updateDocumentMeta: (filePath, patch) => ipcRenderer.invoke("library:update-meta", filePath, patch),
-  saveMarkdown: (filePath, content, expectedContent) => ipcRenderer.invoke("library:save", filePath, content, expectedContent),
+  saveMarkdown: (filePath, content, expectedContent, reason) => ipcRenderer.invoke("library:save", filePath, content, expectedContent, reason),
+  listSnapshots: (filePath) => ipcRenderer.invoke("history:list", filePath),
+  readSnapshot: (filePath, snapshotId) => ipcRenderer.invoke("history:read", filePath, snapshotId),
+  restoreSnapshot: (filePath, snapshotId, currentContent) => ipcRenderer.invoke("history:restore", filePath, snapshotId, currentContent),
   moveMarkdown: (filePath, collection) => ipcRenderer.invoke("library:move", filePath, collection),
   saveDraft: (filePath, content, expectedContent) => ipcRenderer.invoke("draft:save", filePath, content, expectedContent) as Promise<void>,
   deleteMarkdown: (filePath) => ipcRenderer.invoke("library:delete", filePath) as Promise<void>,
@@ -52,6 +56,23 @@ const api: DraftOneApi = {
     const listener = () => callback();
     ipcRenderer.on("workspace:changed", listener);
     return () => ipcRenderer.removeListener("workspace:changed", listener);
+  },
+  listPlugins: () => ipcRenderer.invoke("plugins:list"),
+  setPluginEnabled: (pluginId, enabled) => ipcRenderer.invoke("plugins:set-enabled", pluginId, enabled),
+  savePluginConfig: (pluginId, config) => ipcRenderer.invoke("plugins:save-config", pluginId, config),
+  reloadPlugins: () => ipcRenderer.invoke("plugins:reload"),
+  openPluginsFolder: () => ipcRenderer.invoke("plugins:open-folder"),
+  saveWorkspaceStyles: (styles, activeStyleId) => ipcRenderer.invoke("plugins:save-styles", styles, activeStyleId),
+  extractStyleFromSamples: (samplePaths, nameHint) => ipcRenderer.invoke("styles:extract", samplePaths, nameHint),
+  learnStyleFeedback: (styleId, feedback) => ipcRenderer.invoke("styles:learn-feedback", styleId, feedback),
+  generateTopicBrief: (days) => ipcRenderer.invoke("workflow:generate-brief", days),
+  createIdeaFromBrief: (card) => ipcRenderer.invoke("workflow:create-idea", card),
+  deriveChannelContent: (promptTemplate, draftMarkdown) => ipcRenderer.invoke("export:derive-channel", promptTemplate, draftMarkdown),
+  exportPngCards: (defaultBaseName, dataUrls) => ipcRenderer.invoke("export:save-png-cards", defaultBaseName, dataUrls),
+  onPluginsChanged: (callback) => {
+    const listener = () => callback();
+    ipcRenderer.on("plugins:changed", listener);
+    return () => ipcRenderer.removeListener("plugins:changed", listener);
   },
 };
 

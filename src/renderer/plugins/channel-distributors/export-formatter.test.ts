@@ -1,4 +1,5 @@
 import { describe, expect, it } from "vitest";
+import { formatDouyinProse, splitMarkdownIntoCards } from "./channel-derivatives";
 import { buildStandaloneHtml, renderStyledHtml, stripFrontmatterForExport } from "./export-formatter";
 
 describe("export formatter", () => {
@@ -46,5 +47,42 @@ tags: [观点]
     expect(html).toContain("<!DOCTYPE html>");
     expect(html).toContain("<title>A &amp; &quot;B&quot;</title>");
     expect(html).toContain("World");
+  });
+
+  it("injects custom CSS safely without allowing </style> breakout", () => {
+    const css = ".draft-one-export p { letter-spacing: 0.04em; }</style><script>alert(1)</script>";
+    const snippet = renderStyledHtml("# Heading\n\nBody text", "paper", css);
+    expect(snippet).toContain(".draft-one-export p { letter-spacing: 0.04em; }");
+    expect(snippet).toContain("<\\/style>");
+
+    const standalone = buildStandaloneHtml("Custom", "# Heading\n\nBody text", "paper", ".draft-one-export h1 { color: #222; }");
+    expect(standalone).toContain(".draft-one-export h1 { color: #222; }");
+  });
+
+  it("splits markdown into paginated Xiaohongshu cards and paces Douyin prose cleanly", () => {
+    const md = `---
+stage: ready
+---
+
+# 为什么好工具让人安静
+
+## 少即是多
+
+真正的工具不会抢占注意力，而是把选择权还给人。每一段都保持清晰、克制的节奏。
+
+## 可插拔能力
+
+当核心足够干净时，工作流和分发通道都能按需替换。这样才不会越用越重！现在就试试看。`;
+
+    const cards = splitMarkdownIntoCards(md, 100);
+    expect(cards.length).toBeGreaterThanOrEqual(2);
+    expect(cards[0].index).toBe(1);
+    expect(cards[0].total).toBe(cards.length);
+    expect(cards[0].heading).toBe("少即是多");
+
+    const douyin = formatDouyinProse(md);
+    expect(douyin).not.toContain("stage: ready");
+    expect(douyin).not.toContain("## ");
+    expect(douyin.split("\n\n").length).toBeGreaterThanOrEqual(4);
   });
 });

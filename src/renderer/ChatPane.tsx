@@ -1,4 +1,5 @@
 import { AtSign, PanelRightClose, Paperclip, PenLine, Send, Square } from "lucide-react";
+import type { PluginSlashCommand } from "../shared/plugin-types";
 import type {
   AgentMessage,
   ChatSessionSummary,
@@ -53,6 +54,9 @@ interface Props {
   onUnpinFile: (path: string) => void;
   styles: WritingStyle[];
   activeStyleId: string | null;
+  stylePluginEnabled?: boolean;
+  pluginSlashCommands?: PluginSlashCommand[];
+  onRunPluginCommand?: (prompt: string) => void;
   onChangeStyle: (styleId: string | null) => void;
   onOpenStyles: () => void;
   selectionReference: { text: string } | null;
@@ -97,6 +101,9 @@ export function ChatPane({
   onUnpinFile,
   styles,
   activeStyleId,
+  stylePluginEnabled = true,
+  pluginSlashCommands = [],
+  onRunPluginCommand,
   onChangeStyle,
   onOpenStyles,
   selectionReference,
@@ -151,6 +158,14 @@ export function ChatPane({
         ]
       : []),
     { key: "/settings", detail: t("Settings"), run: openGeneralSettings },
+    ...pluginSlashCommands.map((cmd) => ({
+      key: cmd.command,
+      detail: t(cmd.title),
+      run: () => {
+        const extra = query ? `\n\n${query}` : "";
+        onRunPluginCommand?.(`${cmd.promptTemplate}${extra}`);
+      },
+    })),
   ];
 
   function openChoices(name: string) {
@@ -474,29 +489,31 @@ export function ChatPane({
           )}
           <div className="composer-footer">
             <div className="composer-controls">
-              <label className="composer-select-wrap style-control" title={t("Writing styles")}>
-                <span aria-hidden="true">{activeStyle ? activeStyle.name : t("Default style")}</span>
-                <select
-                  className="composer-select style-select"
-                  aria-label={t("Writing styles")}
-                  value={activeStyleId ?? ""}
-                  onChange={(event) => {
-                    if (event.target.value === "__manage__") {
-                      onOpenStyles();
-                      return;
-                    }
-                    onChangeStyle(event.target.value || null);
-                  }}
-                >
-                  <option value="">{t("Default style")}</option>
-                  {styles.map((style) => (
-                    <option key={style.id} value={style.id}>
-                      {style.name}
-                    </option>
-                  ))}
-                  <option value="__manage__">{t("Manage styles…")}</option>
-                </select>
-              </label>
+              {stylePluginEnabled && (
+                <label className="composer-select-wrap style-control" title={t("Writing styles")}>
+                  <span aria-hidden="true">{activeStyle ? activeStyle.name : t("Default style")}</span>
+                  <select
+                    className="composer-select style-select"
+                    aria-label={t("Writing styles")}
+                    value={activeStyleId ?? ""}
+                    onChange={(event) => {
+                      if (event.target.value === "__manage__") {
+                        onOpenStyles();
+                        return;
+                      }
+                      onChangeStyle(event.target.value || null);
+                    }}
+                  >
+                    <option value="">{t("Default style")}</option>
+                    {styles.map((style) => (
+                      <option key={style.id} value={style.id}>
+                        {style.name}
+                      </option>
+                    ))}
+                    <option value="__manage__">{t("Manage styles…")}</option>
+                  </select>
+                </label>
+              )}
               <label className="composer-select-wrap model-control" title={modelSummary?.activeProfileName}>
                 <span aria-hidden="true">{modelSummary?.model || "deepseek-flash"}</span>
                 <select

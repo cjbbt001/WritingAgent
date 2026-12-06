@@ -3,9 +3,49 @@ import React, { StrictMode } from "react";
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import type { AgentEvent, DraftOneApi, MarkdownFile } from "../shared/types";
+import type { LoadedPluginSummary } from "../shared/plugin-types";
+import { DEFAULT_BUILTIN_SUMMARIES } from "./plugin-registry";
 import App from "./App";
 
-vi.mock("./MarkdownEditor", () => ({ MarkdownEditor: ({ value, onChange }: { value: string; onChange: (text: string) => void }) => <textarea aria-label="Draft editor" value={value} onChange={(event) => onChange(event.target.value)} /> }));
+vi.mock("./MarkdownEditor", () => ({
+  MarkdownEditor: ({
+    value,
+    readOnly,
+    forbiddenWords,
+    onChange,
+    onSelectionChange,
+  }: {
+    value: string;
+    readOnly?: boolean;
+    forbiddenWords?: string[];
+    onChange: (text: string) => void;
+    onSelectionChange?: (selection: { text: string; before: string; after: string } | null) => void;
+  }) => (
+    <textarea
+      aria-label="Draft editor"
+      value={value}
+      readOnly={readOnly}
+      data-forbidden-words={(forbiddenWords ?? []).join(",")}
+      onChange={(event) => onChange(event.target.value)}
+      onSelect={(event) => {
+        if (!onSelectionChange) return;
+        const el = event.currentTarget;
+        const start = el.selectionStart ?? 0;
+        const end = el.selectionEnd ?? 0;
+        const selected = el.value.slice(start, end).trim();
+        onSelectionChange(
+          selected
+            ? {
+                text: selected,
+                before: el.value.slice(Math.max(0, start - 140), start),
+                after: el.value.slice(end, Math.min(el.value.length, end + 140)),
+              }
+            : null,
+        );
+      }}
+    />
+  ),
+}));
 const listeners = new Set<(event: AgentEvent) => void>();
 const session = { id: "test-session", title: "New session", updatedAt: new Date(2026, 10, 16, 12).getTime() };
 
@@ -384,4 +424,373 @@ it("supports Studio quick capture, outline navigation, @ material pinning, style
       [refNote.path],
     ),
   );
+});
+
+it("keeps valid paragraph proposals acceptable after manually editing a different paragraph", async () => {
+  const draft: MarkdownFile = { path: "drafts/Multi.md", name: "Multi.md", title: "Multi", excerpt: "", modifiedAt: 1, collection: "drafts" };
+  const original = "# Multi\n\nFirst para.\n\nKeep me.\n\nSecond para.\n";
+  const proposed = "# Multi\n\nFirst AI.\n\nKeep me.\n\nSecond AI.\n";
+  const manuallyEdited = "# Multi\n\nFirst by hand.\n\nKeep me.\n\nSecond para.\n";
+  const merged = "# Multi\n\nFirst by hand.\n\nKeep me.\n\nSecond AI.\n";
+
+  vi.mocked(window.draftOne.listMarkdown).mockResolvedValue([draft]);
+  window.draftOne.readMarkdown = vi.fn().mockResolvedValue(original);
+  window.draftOne.saveMarkdown = vi.fn().mockResolvedValue(draft);
+  window.draftOne.reviewDraftEdit = vi.fn().mockResolvedValue({
+    pending: null,
+    saved: { file: draft, content: merged },
+  });
+
+  render(<App />);
+  fireEvent.click(await screen.findByRole("button", { name: "Multi" }));
+  const editor = await screen.findByRole("textbox", { name: "Draft editor" });
+
+  act(() => {
+    for (const listener of listeners) {
+      listener({
+        type: "draft-edit-proposed",
+        edit: {
+          id: "multi-edit",
+          path: draft.path,
+          title: draft.title,
+          workspacePath: "E:/writing",
+          sessionId: session.id,
+          originalContent: original,
+          proposedContent: proposed,
+        },
+      });
+    }
+  });
+
+  expect(screen.getByText("2 proposed changes")).toBeTruthy();
+
+  fireEvent.change(editor, { target: { value: manuallyEdited } });
+  expect(screen.getByText("1 proposed changes (1 skipped after edit)")).toBeTruthy();
+  const acceptAll = screen.getByRole("button", { name: "Accept all" });
+  expect(acceptAll.hasAttribute("disabled")).toBe(false);
+
+  fireEvent.click(acceptAll);
+  await waitFor(() => expect(window.draftOne.saveMarkdown).toHaveBeenCalledWith(draft.path, manuallyEdited, original));
+  await waitFor(() => expect(window.draftOne.reviewDraftEdit).toHaveBeenCalledWith(session.id, "multi-edit", 0, null, true));
+  await waitFor(() => expect((editor as HTMLTextAreaElement).value).toBe(merged));
+});
+
+it("opens the version history drawer, previews snapshot diff, and restores a previous version", async () => {
+  const draft: MarkdownFile = { path: "drafts/Story.md", name: "Story.md", title: "Story", excerpt: "", modifiedAt: 1, collection: "drafts" };
+  const current = "# Story\n\nCurrent revised text.\n";
+  const older = "# Story\n\nEarlier calm text.\n";
+  const snapshot = {
+    id: "snap-1",
+    path: draft.path,
+    createdAt: Date.now() - 60000,
+    reason: "pre-ai" as const,
+    wordCount: 3,
+    contentHash: "abc123",
+    summary: "Rewrite opening",
+    content: older,
+  };
+
+  let diskContent = current;
+  vi.mocked(window.draftOne.listMarkdown).mockResolvedValue([draft]);
+  window.draftOne.readMarkdown = vi.fn(async () => diskContent);
+  window.draftOne.listSnapshots = vi.fn().mockResolvedValue([snapshot]);
+  window.draftOne.readSnapshot = vi.fn().mockResolvedValue(snapshot);
+  window.draftOne.restoreSnapshot = vi.fn(async () => {
+    diskContent = older;
+    return { file: draft, content: older };
+  });
+
+  render(<App />);
+  fireEvent.click(await screen.findByRole("button", { name: "Story" }));
+  const editor = await screen.findByRole("textbox", { name: "Draft editor" });
+  await waitFor(() => expect((editor as HTMLTextAreaElement).value).toBe(current));
+
+  fireEvent.click(screen.getByRole("button", { name: "Version history" }));
+  await screen.findByText("Before AI edit");
+  await screen.findByText(/Earlier calm text/);
+
+  fireEvent.click(screen.getByRole("button", { name: "Restore version" }));
+  await waitFor(() => expect(window.draftOne.restoreSnapshot).toHaveBeenCalledWith(draft.path, "snap-1", current));
+  await waitFor(() =>
+    expect((screen.getByRole("textbox", { name: "Draft editor" }) as HTMLTextAreaElement).value).toBe(older),
+  );
+});
+
+it("strips Studio, Style presets, and Export when builtin plugins are disabled and restores them when re-enabled", async () => {
+  const draft: MarkdownFile = { path: "drafts/Core.md", name: "Core.md", title: "Core", excerpt: "", modifiedAt: 1, collection: "drafts" };
+  let pluginState: LoadedPluginSummary[] = DEFAULT_BUILTIN_SUMMARIES.map((p) => ({ ...p }));
+
+  vi.mocked(window.draftOne.listMarkdown).mockResolvedValue([draft]);
+  window.draftOne.readMarkdown = vi.fn().mockResolvedValue("# Core\n\nClean core text.");
+  window.draftOne.listPlugins = vi.fn(async () => pluginState.map((p) => ({ ...p })));
+  window.draftOne.setPluginEnabled = vi.fn(async (id: string, enabled: boolean) => {
+    pluginState = pluginState.map((p) => (p.id === id ? { ...p, enabled } : p));
+    return pluginState.map((p) => ({ ...p }));
+  });
+  window.draftOne.reloadPlugins = vi.fn(async () => pluginState.map((p) => ({ ...p })));
+  window.draftOne.onPluginsChanged = vi.fn(() => () => {});
+
+  render(<App />);
+  fireEvent.click(await screen.findByRole("button", { name: "Core" }));
+  await screen.findByRole("button", { name: "Studio mode" });
+  expect(screen.getByRole("button", { name: "Export" })).toBeTruthy();
+  expect(screen.getByRole("combobox", { name: "Writing styles" })).toBeTruthy();
+
+  fireEvent.click(screen.getByRole("button", { name: "Settings" }));
+  fireEvent.click(await screen.findByRole("button", { name: "Plugins" }));
+
+  const studioSwitch = await screen.findByRole("switch", { name: "Studio Kanban" });
+  const styleSwitch = screen.getByRole("switch", { name: "Personal Style Engine" });
+  const exportSwitch = screen.getByRole("switch", { name: "Channel Distributors & Export" });
+
+  fireEvent.click(studioSwitch);
+  fireEvent.click(styleSwitch);
+  fireEvent.click(exportSwitch);
+  await waitFor(() => expect(window.draftOne.setPluginEnabled).toHaveBeenCalledTimes(3));
+
+  fireEvent.click(screen.getByRole("button", { name: "Close settings" }));
+
+  await waitFor(() => expect(screen.queryByRole("button", { name: "Studio mode" })).toBeNull());
+  expect(screen.queryByRole("button", { name: "Export" })).toBeNull();
+  expect(screen.queryByRole("combobox", { name: "Writing styles" })).toBeNull();
+  expect(screen.getByRole("button", { name: "Writing mode" })).toBeTruthy();
+  expect(screen.getByRole("button", { name: "Library mode" })).toBeTruthy();
+
+  fireEvent.click(screen.getByRole("button", { name: "Settings" }));
+  fireEvent.click(await screen.findByRole("button", { name: "Plugins" }));
+  fireEvent.click(await screen.findByRole("switch", { name: "Studio Kanban" }));
+  fireEvent.click(screen.getByRole("button", { name: "Close settings" }));
+
+  await screen.findByRole("button", { name: "Studio mode" });
+});
+
+it("shows floating selection actions when text is selected, dispatches selection payload, and respects plugin toggle", async () => {
+  const draft: MarkdownFile = { path: "drafts/Essay.md", name: "Essay.md", title: "Essay", excerpt: "", modifiedAt: 1, collection: "drafts" };
+  const body = "# Essay\n\nThis opening sentence is wordy and needs tightening.\n";
+  let pluginState: LoadedPluginSummary[] = DEFAULT_BUILTIN_SUMMARIES.map((p) => ({ ...p }));
+
+  vi.mocked(window.draftOne.listMarkdown).mockResolvedValue([draft]);
+  window.draftOne.readMarkdown = vi.fn().mockResolvedValue(body);
+  window.draftOne.listPlugins = vi.fn(async () => pluginState.map((p) => ({ ...p })));
+  window.draftOne.setPluginEnabled = vi.fn(async (id: string, enabled: boolean) => {
+    pluginState = pluginState.map((p) => (p.id === id ? { ...p, enabled } : p));
+    return pluginState.map((p) => ({ ...p }));
+  });
+  window.draftOne.onPluginsChanged = vi.fn(() => () => {});
+
+  render(<App />);
+  fireEvent.click(await screen.findByRole("button", { name: "Essay" }));
+  const editor = (await screen.findByRole("textbox", { name: "Draft editor" })) as HTMLTextAreaElement;
+  await waitFor(() => expect(editor.value).toBe(body));
+
+  const target = "This opening sentence is wordy and needs tightening.";
+  const start = body.indexOf(target);
+  editor.setSelectionRange(start, start + target.length);
+  fireEvent.select(editor);
+
+  const toolbar = await screen.findByRole("toolbar", { name: "Selection actions" });
+  expect(toolbar).toBeTruthy();
+  const tightenButton = screen.getByRole("button", { name: "Tighten prose" });
+  fireEvent.click(tightenButton);
+
+  await waitFor(() =>
+    expect(window.draftOne.sendMessage).toHaveBeenCalledWith(
+      session.id,
+      expect.stringContaining("精简压缩"),
+      expect.objectContaining({ text: target }),
+      "review",
+      draft.path,
+      "E:/writing",
+    ),
+  );
+
+  // Disabling workflow-automation removes the selection action bar
+  fireEvent.click(screen.getByRole("button", { name: "Settings" }));
+  fireEvent.click(await screen.findByRole("button", { name: "Plugins" }));
+  fireEvent.click(await screen.findByRole("switch", { name: "Workflow Automation & Selection Actions" }));
+  fireEvent.click(screen.getByRole("button", { name: "Close settings" }));
+
+  await waitFor(() => expect(screen.queryByRole("toolbar", { name: "Selection actions" })).toBeNull());
+});
+
+it("renders external read-only notes without write actions while allowing Pin to context", async () => {
+  const externalNote: MarkdownFile = {
+    path: "@external/Obsidian/Space.md",
+    name: "Space.md",
+    title: "Space",
+    excerpt: "Civic space notes",
+    modifiedAt: 2,
+    collection: "library",
+    readOnly: true,
+    sourceLabel: "Obsidian",
+    tags: ["urban"],
+  };
+  vi.mocked(window.draftOne.listMarkdown).mockResolvedValue([externalNote]);
+  vi.mocked(window.draftOne.searchMarkdown).mockResolvedValue([externalNote]);
+  window.draftOne.readMarkdown = vi.fn().mockResolvedValue("# Space\n\nRead-only Obsidian note.");
+
+  render(<App />);
+  fireEvent.click(await screen.findByRole("button", { name: "Library mode" }));
+  fireEvent.click(await screen.findByRole("button", { name: "Space" }));
+
+  const editor = (await screen.findByRole("textbox", { name: "Draft editor" })) as HTMLTextAreaElement;
+  await waitFor(() => expect(editor.value).toBe("Read-only Obsidian note."));
+  expect(editor.readOnly).toBe(true);
+  expect(screen.getByText("EXTERNAL · Obsidian")).toBeTruthy();
+  expect(screen.queryByRole("button", { name: "Save document" })).toBeNull();
+  expect(screen.queryByRole("button", { name: "Mark published" })).toBeNull();
+  expect(screen.queryByTitle("Delete")).toBeNull();
+
+  const pinButton = screen.getByRole("button", { name: "Pin to context" });
+  fireEvent.click(pinButton);
+  expect(screen.getByRole("button", { name: "Pinned to context" })).toBeTruthy();
+});
+
+it("auto-switches active style from draft frontmatter and lets user remember rejected Diff feedback", async () => {
+  const shortDraft: MarkdownFile = {
+    path: "drafts/Note.md",
+    name: "Note.md",
+    title: "Note",
+    excerpt: "",
+    modifiedAt: 2,
+    collection: "drafts",
+    style: "short-note",
+  };
+  const essayDraft: MarkdownFile = {
+    path: "drafts/Essay.md",
+    name: "Essay.md",
+    title: "Essay",
+    excerpt: "",
+    modifiedAt: 1,
+    collection: "drafts",
+    style: "quiet-essay",
+  };
+  const shortBody = "---\nstyle: short-note\n---\n\n# Note\n\nOriginal short sentence.\n";
+  const shortProposed = "---\nstyle: short-note\n---\n\n# Note\n\nBloated AI empowerment sentence.\n";
+  const essayBody = "---\nstyle: quiet-essay\n---\n\n# Essay\n\nQuiet opening.\n";
+
+  vi.mocked(window.draftOne.listMarkdown).mockResolvedValue([shortDraft, essayDraft]);
+  window.draftOne.readMarkdown = vi.fn(async (p) => (p === shortDraft.path ? shortBody : essayBody));
+  window.draftOne.reviewDraftEdit = vi.fn().mockResolvedValue({ pending: null });
+  window.draftOne.learnStyleFeedback = vi.fn().mockResolvedValue({
+    rule: "Avoid hype words.",
+    forbiddenWords: ["empowerment"],
+    plugins: DEFAULT_BUILTIN_SUMMARIES,
+  });
+
+  render(<App />);
+  fireEvent.click(await screen.findByRole("button", { name: "Note" }));
+  const editor = await screen.findByRole("textbox", { name: "Draft editor" });
+  await waitFor(() =>
+    expect((screen.getByRole("combobox", { name: "Writing styles" }) as HTMLSelectElement).value).toBe("short-note"),
+  );
+  expect(editor.getAttribute("data-forbidden-words")).toContain("赋能");
+
+  // Rejecting a proposed edit surfaces the "Remember in style" chip
+  act(() => {
+    for (const listener of listeners) {
+      listener({
+        type: "draft-edit-proposed",
+        edit: {
+          id: "fb-1",
+          path: shortDraft.path,
+          title: shortDraft.title,
+          workspacePath: "E:/writing",
+          sessionId: session.id,
+          originalContent: shortBody,
+          proposedContent: shortProposed,
+        },
+      });
+    }
+  });
+
+  fireEvent.click(await screen.findByRole("button", { name: "Reject all" }));
+  const rememberBtn = await screen.findByRole("button", { name: "Remember in style" });
+  fireEvent.click(rememberBtn);
+
+  await waitFor(() =>
+    expect(window.draftOne.learnStyleFeedback).toHaveBeenCalledWith(
+      "short-note",
+      expect.objectContaining({ kind: "rejected", aiText: expect.stringContaining("Bloated AI empowerment sentence") }),
+    ),
+  );
+
+  // Switching to a draft bound to quiet-essay switches the active style and forbidden words
+  fireEvent.click(screen.getByRole("button", { name: "Essay" }));
+  await waitFor(() =>
+    expect((screen.getByRole("combobox", { name: "Writing styles" }) as HTMLSelectElement).value).toBe("quiet-essay"),
+  );
+  expect((screen.getByRole("textbox", { name: "Draft editor" })).getAttribute("data-forbidden-words")).toContain("显而易见");
+});
+
+it("generates Studio topic briefs and opens a seeded idea draft with pinned sources", async () => {
+  const createdIdea: MarkdownFile = {
+    path: "drafts/Local Calm Tools.md",
+    name: "Local Calm Tools.md",
+    title: "Local Calm Tools",
+    excerpt: "",
+    modifiedAt: 10,
+    collection: "drafts",
+    stage: "idea",
+  };
+  let files: MarkdownFile[] = [
+    { path: "Quiet Tools.md", name: "Quiet Tools.md", title: "Quiet Tools", excerpt: "", modifiedAt: 5, collection: "library" },
+  ];
+  vi.mocked(window.draftOne.listMarkdown).mockImplementation(async () => files);
+  window.draftOne.readMarkdown = vi.fn().mockResolvedValue("---\nstage: idea\n---\n\n# Local Calm Tools\n\n## Outline\n\n- Calm core\n");
+  window.draftOne.generateTopicBrief = vi.fn().mockResolvedValue([
+    {
+      title: "Local Calm Tools",
+      angle: "Why local Markdown outlasts noisy cloud suites.",
+      outline: ["Calm core", "Plugin boundaries"],
+      sourcePaths: ["Quiet Tools.md"],
+    },
+  ]);
+  window.draftOne.createIdeaFromBrief = vi.fn(async () => {
+    files = [...files, createdIdea];
+    return { file: createdIdea, pinnedPaths: ["Quiet Tools.md"] };
+  });
+
+  render(<App />);
+  fireEvent.click(await screen.findByRole("button", { name: "Studio mode" }));
+  fireEvent.click(await screen.findByRole("button", { name: "Topic brief" }));
+
+  expect(await screen.findByText("Why local Markdown outlasts noisy cloud suites.")).toBeTruthy();
+  fireEvent.click(screen.getByRole("button", { name: "Start idea draft" }));
+
+  await waitFor(() => expect(window.draftOne.createIdeaFromBrief).toHaveBeenCalledTimes(1));
+  const editor = (await screen.findByRole("textbox", { name: "Draft editor" })) as HTMLTextAreaElement;
+  await waitFor(() => expect(editor.value).toContain("Calm core"));
+  expect(document.querySelector(".pinned-context-pill")?.textContent).toContain("Quiet Tools");
+});
+
+it("renders Xiaohongshu cards and Douyin prose pacing inside ExportDialog without altering the draft", async () => {
+  const draft: MarkdownFile = {
+    path: "drafts/Editorial.md",
+    name: "Editorial.md",
+    title: "Editorial",
+    excerpt: "",
+    modifiedAt: 3,
+    collection: "drafts",
+  };
+  vi.mocked(window.draftOne.listMarkdown).mockResolvedValue([draft]);
+  window.draftOne.readMarkdown = vi.fn().mockResolvedValue("# Editorial\n\n## First Point\n\nFirst sentence. Second sentence.\n\n## Second Point\n\nThird paragraph body.");
+  window.draftOne.saveMarkdown = vi.fn();
+  window.draftOne.exportPngCards = vi.fn().mockResolvedValue("E:/exports");
+
+  render(<App />);
+  fireEvent.click(await screen.findByRole("button", { name: "Editorial" }));
+  await screen.findByRole("textbox", { name: "Draft editor" });
+  fireEvent.click(screen.getByRole("button", { name: "Export" }));
+
+  fireEvent.click(await screen.findByRole("button", { name: "Platform adaptation" }));
+  fireEvent.click(await screen.findByRole("button", { name: "Xiaohongshu cards" }));
+
+  expect(document.querySelectorAll(".xhs-card-preview").length).toBeGreaterThanOrEqual(2);
+  fireEvent.click(screen.getByRole("button", { name: "Export PNG cards" }));
+  await waitFor(() => expect(window.draftOne.exportPngCards).toHaveBeenCalledTimes(1));
+
+  fireEvent.click(screen.getByRole("button", { name: "Douyin prose pacing" }));
+  expect(document.querySelector(".douyin-prose-preview")?.textContent).toContain("First sentence.");
+  expect(window.draftOne.saveMarkdown).not.toHaveBeenCalled();
 });

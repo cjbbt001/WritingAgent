@@ -22,11 +22,15 @@ import type {
   ModelSummary,
   PendingDraftEdit,
   DraftSelection,
+  StyleFeedbackInput,
   ThinkingLevel,
+  TopicBriefCard,
   UiPreferences,
   WorkspaceInfo,
   WritingStyle,
 } from "../shared/types";
+import { relocateDraftChanges } from "../shared/draft-changes";
+import { parseFrontmatter } from "../shared/frontmatter";
 import { LanguageContext, translate } from "./i18n";
 import { SettingsDialog, type SettingsPage } from "./SettingsDialog";
 import { documentBody, documentTitle, sameDocument, withTitle, type SaveState } from "./document";
@@ -34,9 +38,10 @@ import { WorkspaceSidebar } from "./WorkspaceSidebar";
 import { DraftPane } from "./DraftPane";
 import { ChatPane } from "./ChatPane";
 import { LibraryView } from "./LibraryView";
-import { StudioView, type StudioFilter } from "./StudioView";
-import { ExportDialog } from "./ExportDialog";
-import { StylePresetsDialog } from "./StylePresetsDialog";
+import { StudioView, type StudioFilter } from "./plugins/studio-kanban/StudioView";
+import { ExportDialog } from "./plugins/channel-distributors/ExportDialog";
+import { StylePresetsDialog } from "./plugins/style-engine/StylePresetsDialog";
+import { usePlugins } from "./plugin-registry";
 
 interface ChatTurn extends AgentMessage {
   id: string;
@@ -75,6 +80,8 @@ function App() {
   const [reviewing, setReviewing] = useState<string | null>(null);
   const reviewInFlight = useRef(false);
   const [pendingEdits, setPendingEdits] = useState<PendingDraftEdit[]>([]);
+  const [styleFeedbackCandidate, setStyleFeedbackCandidate] = useState<{ path: string; payload: StyleFeedbackInput } | null>(null);
+  const [lastAcceptedHunk, setLastAcceptedHunk] = useState<{ path: string; aiText: string } | null>(null);
   const [selectionReference, setSelectionReference] = useState<{
     path: string;
     text: string;
@@ -119,6 +126,7 @@ function App() {
   const draftOpenRequest = useRef(0);
   const [switchingModel, setSwitchingModel] = useState(false);
   const [modelSummary, setModelSummary] = useState<ModelSummary | null>(null);
+  const pluginSlots = usePlugins(workspace?.path);
   const [contextMenu, setContextMenu] = useState<{ x: number; y: number; file?: MarkdownFile } | null>(null);
   const [sessionAction, setSessionAction] = useState<{ target: ChatSessionSummary; kind: "rename" | "delete" } | null>(
     null,
@@ -571,11 +579,12 @@ function App() {
     }
   };
 
-  const send = async (overrideText?: string) => {
+  const send = async (overrideText?: string, explicitSelection?: DraftSelection) => {
     const text = (overrideText ?? input).trim();
     if (!text || running || sending.current || startingSession.current || reviewInFlight.current || switchingModel || composition.current.draft) return;
     if (
       !overrideText &&
+      !explicitSelection &&
       selectionReference &&
       (selectionReference.path !== liveDraft.current.file?.path ||
         !sameDocument(liveDraft.current.text, selectionReference.document))
@@ -590,7 +599,7 @@ function App() {
       let current = session;
       if (!current) current = await window.draftOne.createSession();
       await flushDraft();
-      if (!overrideText && selectionReference && (selectionReference.path !== liveDraft.current.file?.path || !sameDocument(await window.draftOne.readMarkdown(selectionReference.path), selectionReference.document))) {
+      if (!overrideText && !explicitSelection && selectionReference && (selectionReference.path !== liveDraft.current.file?.path || !sameDocument(await window.draftOne.readMarkdown(selectionReference.path), selectionReference.document))) {
         throw new Error(t("The selected passage changed. Select it again before sending."));
       }
       if (currentView.current.workspace?.path !== workspace?.path || currentView.current.session?.id !== session?.id) {
@@ -615,10 +624,10 @@ function App() {
       setError("");
       loadingHistory.current = null;
       setTurns((items) => [...items, { id: crypto.randomUUID(), role: "user", text }]);
-      const selection = !overrideText && selectionReference
+      const selection = explicitSelection ?? (!overrideText && selectionReference
         ? { text: selectionReference.text, before: selectionReference.before, after: selectionReference.after }
-        : undefined;
-      if (!overrideText) setSelectionReference(null);
+        : undefined);
+      if (!overrideText || explicitSelection) setSelectionReference(null);
       sending.current = false;
       const validPins = pinnedPaths.filter((item) => item !== path && files.some((file) => file.path === item));
       if (validPins.length > 0) {
@@ -818,6 +827,7 @@ function App() {
     setSettingsPage(null);
     try {
       setModelSummary(await window.draftOne.getModelSummary());
+      await pluginSlots.refreshPlugins();
     } catch (cause) {
       setError(String(cause));
     }
@@ -827,6 +837,21 @@ function App() {
     liveDraft.current.text = text;
     setDraftText(text);
     setSaveState(sameDocument(text, savedDraftText.current) ? "saved" : "dirty");
+    if (
+      lastAcceptedHunk &&
+      liveDraft.current.file?.path === lastAcceptedHunk.path &&
+      !text.includes(lastAcceptedHunk.aiText)
+    ) {
+      setStyleFeedbackCandidate({
+        path: lastAcceptedHunk.path,
+        payload: {
+          kind: "edited-after-accept",
+          aiText: lastAcceptedHunk.aiText,
+          userText: text.slice(0, 1200),
+        },
+      });
+      setLastAcceptedHunk(null);
+    }
   }
 
   const saveActiveArticle = () => {
@@ -857,6 +882,40 @@ function App() {
     }
   };
 
+  const restoreDraftSnapshot = async (snapshotId: string) => {
+    const target = liveDraft.current.file;
+    if (!target || reviewInFlight.current || composition.current.draft) return;
+    try {
+      await enqueueSave(async () => {
+        const latest = liveDraft.current.file;
+        if (!latest) return;
+        mutating.current++;
+        try {
+          const result = await window.draftOne.restoreSnapshot(latest.path, snapshotId, liveDraft.current.text);
+          savedDraftText.current = result.content;
+          liveDraft.current = { file: result.file, text: result.content };
+          setActiveDraft(result.file);
+          setDraftText(result.content);
+          setDraftRevision((value) => value + 1);
+          setSelectionReference(null);
+          setSaveState("saved");
+          setError("");
+          setFiles((items) => items.map((file) => (file.path === latest.path ? result.file : file)));
+          if (result.file.path !== latest.path) {
+            setSessions((items) =>
+              items.map((item) => (item.draftPath === latest.path ? { ...item, draftPath: result.file.path } : item)),
+            );
+            setSession((item) => (item?.draftPath === latest.path ? { ...item, draftPath: result.file.path } : item));
+          }
+        } finally {
+          mutating.current--;
+        }
+      });
+    } catch (cause) {
+      setError(String(cause));
+    }
+  };
+
   const resolvePendingEdit = async (edit: PendingDraftEdit, index: number | null, accept: boolean, automatic = false) => {
     if (
       !automatic && (reviewInFlight.current || edit.workspacePath !== workspace?.path || edit.sessionId !== session?.id)
@@ -873,25 +932,66 @@ function App() {
         }
         mutating.current++;
         try {
+          let targetPath = edit.path;
           if (accept && activeWorkspace) {
             const draft = liveDraft.current;
             const article = liveArticle.current;
-            if (
-              (draft.file?.path === edit.path &&
-                (composition.current.draft || !sameDocument(draft.text, edit.originalContent))) ||
-              (article.file?.path === edit.path && (composition.current.article || article.dirty))
-            ) {
+            if (article.file?.path === edit.path && (composition.current.article || article.dirty)) {
               throw new Error("The draft changed. Save your edits and ask the agent to regenerate the proposal.");
             }
+            if (draft.file?.path === edit.path) {
+              if (composition.current.draft) {
+                throw new Error("The draft changed. Save your edits and ask the agent to regenerate the proposal.");
+              }
+              const relocated = relocateDraftChanges(edit, draft.text);
+              const targets = index === null
+                ? relocated.filter((item) => !item.stale)
+                : relocated[index] && !relocated[index].stale
+                  ? [relocated[index]]
+                  : [];
+              if (!targets.length) {
+                throw new Error("The draft changed. Save your edits and ask the agent to regenerate the proposal.");
+              }
+              if (!sameDocument(draft.text, savedDraftText.current)) {
+                const savedManual = await window.draftOne.saveMarkdown(draft.file.path, draft.text, savedDraftText.current);
+                savedDraftText.current = draft.text;
+                liveDraft.current = { file: savedManual, text: draft.text };
+                setActiveDraft(savedManual);
+                setSaveState("saved");
+                setFiles((items) => items.map((file) => (file.path === draft.file!.path ? savedManual : file)));
+                targetPath = savedManual.path;
+              }
+            }
           }
+          const snapshotBeforeReview = liveDraft.current.file?.path === edit.path ? liveDraft.current.text : edit.originalContent;
+          const relocatedBefore = relocateDraftChanges(edit, snapshotBeforeReview);
+          const targetHunk = index !== null ? relocatedBefore[index] : relocatedBefore.find((item) => !item.stale) ?? relocatedBefore[0];
           const result = automatic
             ? await window.draftOne.reviewDraftEdit(edit.sessionId, edit.id, edit.revision ?? 0, index, accept, edit.workspacePath)
             : await window.draftOne.reviewDraftEdit(edit.sessionId, edit.id, edit.revision ?? 0, index, accept);
           setPendingEdits((current) => current.flatMap((item) =>
             item.id === edit.id ? (result.pending ? [result.pending] : []) : [item]));
+          if (!automatic && activeWorkspace) {
+            if (!accept && targetHunk?.text.trim()) {
+              setStyleFeedbackCandidate({
+                path: edit.path,
+                payload: {
+                  kind: "rejected",
+                  originalText: targetHunk.originalText,
+                  aiText: targetHunk.text,
+                },
+              });
+            } else if (accept && targetHunk?.text.trim()) {
+              setLastAcceptedHunk({
+                path: result.saved?.file.path ?? edit.path,
+                aiText: targetHunk.text.trim(),
+              });
+              setStyleFeedbackCandidate(null);
+            }
+          }
           if (!result.saved || currentView.current.workspace?.path !== edit.workspacePath) return;
           const { file: saved, content } = result.saved;
-          if (liveDraft.current.file?.path === edit.path) {
+          if (liveDraft.current.file?.path === targetPath || liveDraft.current.file?.path === edit.path) {
             savedDraftText.current = content;
             liveDraft.current = { file: saved, text: content };
             setActiveDraft(saved);
@@ -899,7 +999,7 @@ function App() {
             setSelectionReference(null);
             setSaveState("saved");
           }
-          if (liveArticle.current.file?.path === edit.path) {
+          if (liveArticle.current.file?.path === targetPath || liveArticle.current.file?.path === edit.path) {
             savedArticleText.current = content;
             liveArticle.current = { file: saved, text: content, dirty: false };
             setSelectedArticle(saved);
@@ -907,7 +1007,7 @@ function App() {
             setArticleDirty(false);
             setArticleSaveState("saved");
           }
-          setFiles((items) => items.map((file) => (file.path === edit.path ? saved : file)));
+          setFiles((items) => items.map((file) => (file.path === targetPath || file.path === edit.path ? saved : file)));
           await refreshSessions();
         } finally {
           mutating.current--;
@@ -986,7 +1086,7 @@ function App() {
   function flushArticle(titleOnly = false): Promise<void> {
     return enqueueSave(async () => {
       const current = { ...liveArticle.current };
-      if (!current.file || !current.dirty) return;
+      if (!current.file || current.file.readOnly || !current.dirty) return;
       if (composition.current.article) return;
       const content = titleOnly ? withTitle(savedArticleText.current, documentTitle(current.text)) : current.text;
       if (content === savedArticleText.current) return;
@@ -1286,10 +1386,17 @@ function App() {
       .saveUiPreferences({ activeStyleId: styleId })
       .then(setUiPreferences)
       .catch((cause) => setError(String(cause)));
+    if (liveDraft.current.file && !reviewInFlight.current && typeof window.draftOne.updateDocumentMeta === "function") {
+      void updateDraftMeta({ style: styleId ?? undefined });
+    }
   };
 
   const saveStyles = async (styles: WritingStyle[], activeStyleId: string | null) => {
     try {
+      if (window.draftOne.saveWorkspaceStyles) {
+        const nextPlugins = await window.draftOne.saveWorkspaceStyles(styles, activeStyleId);
+        pluginSlots.setPlugins(nextPlugins);
+      }
       const updated = await window.draftOne.saveUiPreferences({ styles, activeStyleId });
       setUiPreferences(updated);
     } catch (cause) {
@@ -1302,8 +1409,46 @@ function App() {
     void send(prompt);
   };
 
-  const writingStyles = uiPreferences?.styles ?? [];
-  const activeStyleId = uiPreferences?.activeStyleId ?? null;
+  const workflowPluginEnabled = pluginSlots.plugins.some(
+    (plugin) => plugin.id === "workflow-automation" && plugin.enabled,
+  );
+
+  const handleGenerateBrief = async (): Promise<TopicBriefCard[]> => {
+    if (typeof window.draftOne?.generateTopicBrief !== "function") return [];
+    return window.draftOne.generateTopicBrief(14);
+  };
+
+  const handleCreateIdeaFromBrief = async (card: TopicBriefCard) => {
+    if (typeof window.draftOne?.createIdeaFromBrief !== "function") return;
+    const result = await window.draftOne.createIdeaFromBrief(card);
+    await refreshFiles();
+    await switchMode("writing");
+    setPinnedPaths(result.pinnedPaths.slice(0, 4));
+    await selectDraft(result.file);
+  };
+
+  const writingStyles = pluginSlots.hasHostApi
+    ? (pluginSlots.stylePluginEnabled ? pluginSlots.styles : [])
+    : (uiPreferences?.styles ?? pluginSlots.styles);
+  const draftBoundStyleId = activeDraft ? (parseFrontmatter(draftText).meta.style ?? activeDraft.style) : undefined;
+  const activeStyleId = draftBoundStyleId !== undefined ? (draftBoundStyleId || null) : (uiPreferences?.activeStyleId ?? null);
+  const activeStyleObj = writingStyles.find((item) => item.id === activeStyleId) ?? null;
+
+  const rememberStyleFeedback = async () => {
+    if (!styleFeedbackCandidate || !activeStyleId || !window.draftOne.learnStyleFeedback) return;
+    try {
+      const result = await window.draftOne.learnStyleFeedback(activeStyleId, styleFeedbackCandidate.payload);
+      pluginSlots.setPlugins(result.plugins);
+    } catch (cause) {
+      setError(String(cause));
+    }
+  };
+
+  useEffect(() => {
+    if (mode === "studio" && !pluginSlots.studioEnabled) {
+      setMode("writing");
+    }
+  }, [mode, pluginSlots.studioEnabled]);
 
   return (
     <LanguageContext.Provider value={uiPreferences?.language || "en"}>
@@ -1351,6 +1496,8 @@ function App() {
                 <WorkspaceSidebar
                   workspacePath={workspace.path}
                   mode={mode}
+                  studioEnabled={pluginSlots.studioEnabled}
+                  stylePluginEnabled={pluginSlots.stylePluginEnabled}
                   studioFilter={studioFilter}
                   setStudioFilter={setStudioFilter}
                   styles={writingStyles}
@@ -1399,10 +1546,13 @@ function App() {
                     </span>
                   </div>
                 )}
-                {mode === "studio" ? (
+                {mode === "studio" && pluginSlots.studioEnabled ? (
                   <StudioView
                     files={files}
                     filter={studioFilter}
+                    workflowEnabled={workflowPluginEnabled}
+                    onGenerateBrief={handleGenerateBrief}
+                    onCreateIdeaFromBrief={handleCreateIdeaFromBrief}
                     onCreateDraft={createDraft}
                     onQuickCapture={handleQuickCapture}
                     onOpenDraft={openFromStudioDraft}
@@ -1423,6 +1573,7 @@ function App() {
                       )}
                       openDraftMenu={(x, y, file) => { setSessionMenu(null); setContextMenu({ x, y, file }); }}
                       showWordCount={uiPreferences?.showWordCount ?? true}
+                      canExport={pluginSlots.exporters.length > 0}
                       proposals={pendingEdits.filter(
                         (edit) => edit.workspacePath === workspace.path && edit.sessionId === session?.id,
                       )}
@@ -1433,6 +1584,28 @@ function App() {
                       onUpdateMeta={(patch) => void updateDraftMeta(patch)}
                       onOpenExport={() => setShowExport(true)}
                       onPublishDraft={(file) => void publish(file)}
+                      onRestoreSnapshot={restoreDraftSnapshot}
+                      activeSelection={
+                        selectionReference && selectionReference.path === activeDraft?.path
+                          ? { text: selectionReference.text, before: selectionReference.before, after: selectionReference.after }
+                          : null
+                      }
+                      selectionActions={pluginSlots.selectionActions}
+                      running={running}
+                      forbiddenWords={pluginSlots.stylePluginEnabled ? activeStyleObj?.forbiddenWords : undefined}
+                      activeStyleName={pluginSlots.stylePluginEnabled ? activeStyleObj?.name ?? null : null}
+                      styleFeedback={
+                        styleFeedbackCandidate && styleFeedbackCandidate.path === activeDraft?.path
+                          ? styleFeedbackCandidate.payload
+                          : null
+                      }
+                      onRememberStyleFeedback={rememberStyleFeedback}
+                      onDismissStyleFeedback={() => setStyleFeedbackCandidate(null)}
+                      onRunSelectionAction={(action, sel) => {
+                        const rendered = action.promptTemplate.replaceAll("{{selection}}", sel.text);
+                        setShowAgent(true);
+                        void send(rendered, sel);
+                      }}
                       resolvePendingEdit={resolvePendingEdit}
                       setSelectedText={selectDraftPassage}
                       setDraftComposing={setDraftComposing}
@@ -1469,6 +1642,9 @@ function App() {
                       onUnpinFile={unpinFile}
                       styles={writingStyles}
                       activeStyleId={activeStyleId}
+                      stylePluginEnabled={pluginSlots.stylePluginEnabled}
+                      pluginSlashCommands={pluginSlots.slashCommands}
+                      onRunPluginCommand={(prompt) => void send(prompt)}
                       onChangeStyle={selectStyle}
                       onOpenStyles={() => setShowStyles(true)}
                       selectionReference={selectionReference}
@@ -1654,7 +1830,12 @@ function App() {
                 {t("New")}
               </button>
             )}
-            {contextMenu.file && (
+            {contextMenu.file && contextMenu.file.readOnly ? (
+              <button role="menuitem" onClick={() => togglePinFile(contextMenu.file!.path)}>
+                <Check size={15} />
+                {t(pinnedPaths.includes(contextMenu.file.path) ? "Remove reference" : "Pin to context")}
+              </button>
+            ) : contextMenu.file && (
               <>
                 {mode === "library" && (
                   <>
@@ -1685,16 +1866,17 @@ function App() {
             )}
           </div>
         )}
-        {showExport && activeDraft && (
+        {showExport && activeDraft && pluginSlots.exporters.length > 0 && (
           <ExportDialog
             title={activeDraft.title}
             markdown={draftText}
+            exporters={pluginSlots.exporters}
             onClose={() => setShowExport(false)}
             onExportFile={(name, content, format) => window.draftOne.exportFile(name, content, format)}
             onAdaptWithAgent={adaptWithAgent}
           />
         )}
-        {showStyles && (
+        {showStyles && pluginSlots.stylePluginEnabled && (
           <StylePresetsDialog
             styles={writingStyles}
             activeStyleId={activeStyleId}
@@ -1707,6 +1889,7 @@ function App() {
           <SettingsDialog
             initialPage={settingsPage}
             onPreferencesChange={setUiPreferences}
+            onPluginsChange={pluginSlots.setPlugins}
             onClose={() => void closeSettings()}
           />
         )}

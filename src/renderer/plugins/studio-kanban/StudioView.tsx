@@ -1,13 +1,16 @@
 import { useMemo, useState } from "react";
-import { Plus } from "lucide-react";
-import type { DraftStage, MarkdownFile } from "../shared/types";
-import { useLanguage } from "./i18n";
+import { Plus, Sparkles, X } from "lucide-react";
+import type { DraftStage, MarkdownFile, TopicBriefCard } from "../../../shared/types";
+import { useLanguage } from "../../i18n";
 
 export type StudioFilter = "all" | "week" | "review" | "materials";
 
 interface Props {
   files: MarkdownFile[];
   filter: StudioFilter;
+  workflowEnabled?: boolean;
+  onGenerateBrief?: () => Promise<TopicBriefCard[]>;
+  onCreateIdeaFromBrief?: (card: TopicBriefCard) => Promise<void>;
   onCreateDraft: () => void;
   onQuickCapture: (text: string) => Promise<void>;
   onOpenDraft: (file: MarkdownFile) => void;
@@ -27,6 +30,9 @@ function draftStage(file: MarkdownFile): DraftStage {
 export function StudioView({
   files,
   filter,
+  workflowEnabled = false,
+  onGenerateBrief,
+  onCreateIdeaFromBrief,
   onCreateDraft,
   onQuickCapture,
   onOpenDraft,
@@ -37,6 +43,10 @@ export function StudioView({
   const [capture, setCapture] = useState("");
   const [capturing, setCapturing] = useState(false);
   const [captureSaved, setCaptureSaved] = useState(false);
+  const [briefCards, setBriefCards] = useState<TopicBriefCard[]>([]);
+  const [briefLoading, setBriefLoading] = useState(false);
+  const [briefError, setBriefError] = useState<string | null>(null);
+  const [creatingBriefIndex, setCreatingBriefIndex] = useState<number | null>(null);
 
   const weekAgo = useMemo(() => Date.now() - 7 * 24 * 60 * 60 * 1000, []);
   const drafts = useMemo(() => files.filter((f) => f.collection === "drafts"), [files]);
@@ -82,6 +92,36 @@ export function StudioView({
     }
   };
 
+  const handleGenerateBrief = async () => {
+    if (!onGenerateBrief || briefLoading) return;
+    setBriefLoading(true);
+    setBriefError(null);
+    try {
+      const cards = await onGenerateBrief();
+      setBriefCards(cards);
+      if (cards.length === 0) {
+        setBriefError(t("No recent notes found to synthesize a topic brief."));
+      }
+    } catch (cause) {
+      setBriefError(String(cause));
+    } finally {
+      setBriefLoading(false);
+    }
+  };
+
+  const handleStartIdea = async (card: TopicBriefCard, index: number) => {
+    if (!onCreateIdeaFromBrief || creatingBriefIndex !== null) return;
+    setCreatingBriefIndex(index);
+    setBriefError(null);
+    try {
+      await onCreateIdeaFromBrief(card);
+    } catch (cause) {
+      setBriefError(String(cause));
+    } finally {
+      setCreatingBriefIndex(null);
+    }
+  };
+
   return (
     <div className="studio-view">
       <div className="studio-container">
@@ -91,6 +131,15 @@ export function StudioView({
             <span className="studio-metrics">
               {t("This week")} {weeklyWords.toLocaleString()} {t("words")} · {drafts.length} {t("active")} · {published.length} {t("published count")}
             </span>
+            {workflowEnabled && onGenerateBrief && (
+              <button
+                className="subtle-button"
+                disabled={briefLoading}
+                onClick={() => void handleGenerateBrief()}
+              >
+                <Sparkles size={14} /> {briefLoading ? t("Generating brief...") : t("Topic brief")}
+              </button>
+            )}
             <button className="primary-button" onClick={() => void onCreateDraft()}>
               <Plus size={14} /> {t("New draft")}
             </button>
@@ -114,6 +163,62 @@ export function StudioView({
           />
           {captureSaved && <span className="capture-status">{t("Captured to library")}</span>}
         </form>
+
+        {briefError && (
+          <div className="topic-brief-notice">
+            <span>{briefError}</span>
+            <button className="icon-button" aria-label={t("Close")} onClick={() => setBriefError(null)}>
+              <X size={14} />
+            </button>
+          </div>
+        )}
+
+        {briefCards.length > 0 && (
+          <section className="topic-brief-panel" aria-label={t("Topic brief")}>
+            <div className="topic-brief-head">
+              <div className="topic-brief-title">
+                <Sparkles size={14} />
+                <span>{t("Topic brief")}</span>
+              </div>
+              <button className="icon-button" aria-label={t("Close")} onClick={() => setBriefCards([])}>
+                <X size={14} />
+              </button>
+            </div>
+            <div className="topic-brief-grid">
+              {briefCards.map((card, index) => (
+                <article key={`${card.title}-${index}`} className="topic-brief-card">
+                  <h4>{card.title}</h4>
+                  {card.angle && <p className="topic-brief-angle">{card.angle}</p>}
+                  {card.outline.length > 0 && (
+                    <ul className="topic-brief-outline">
+                      {card.outline.map((point, pointIndex) => (
+                        <li key={pointIndex}>{point}</li>
+                      ))}
+                    </ul>
+                  )}
+                  {card.sourcePaths.length > 0 && (
+                    <div className="topic-brief-sources">
+                      {card.sourcePaths.map((sourcePath) => (
+                        <span key={sourcePath} className="topic-brief-source" title={sourcePath}>
+                          {sourcePath.split(/[\\/]/).pop() || sourcePath}
+                        </span>
+                      ))}
+                    </div>
+                  )}
+                  {onCreateIdeaFromBrief && (
+                    <button
+                      className="subtle-button topic-brief-cta"
+                      disabled={creatingBriefIndex === index}
+                      onClick={() => void handleStartIdea(card, index)}
+                    >
+                      <Plus size={13} /> {creatingBriefIndex === index ? t("Creating draft...") : t("Start idea draft")}
+                    </button>
+                  )}
+                </article>
+              ))}
+            </div>
+          </section>
+        )}
 
         {filter === "materials" ? (
           <section className="studio-materials-grid" aria-label={t("Materials")}>

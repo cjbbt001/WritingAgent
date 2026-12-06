@@ -175,3 +175,59 @@ it("rejects ambiguous replacements, groups revisions, and persists session manag
     await rm(root, { recursive: true, force: true });
   }
 });
+
+it("relocates and applies non-conflicting hunks after manual edits while rejecting conflicting hunks", async () => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "writing-agent-partial-"));
+  const events: AgentEvent[] = [];
+  const actions = [
+    ["edit_draft", { old_text: "First paragraph.", new_text: "First AI." }],
+    ["edit_draft", { old_text: "Second paragraph.", new_text: "Second AI." }],
+    undefined,
+  ] as const;
+  let calls = 0;
+  const server = createServer(async (request, response) => {
+    let body = "";
+    for await (const part of request) body += part;
+    const payload = JSON.parse(body);
+    const call = actions[calls++];
+    const send = (delta: object, finish: string | null) =>
+      response.write("data: " + JSON.stringify({ id: "mock", object: "chat.completion.chunk", model: payload.model, choices: [{ index: 0, delta, finish_reason: finish }] }) + "\n\n");
+    response.writeHead(200, { "content-type": "text/event-stream" });
+    send({ role: "assistant" }, null);
+    if (call) send({ tool_calls: [{ index: 0, id: "c_" + calls, type: "function", function: { name: call[0], arguments: JSON.stringify(call[1]) } }] }, null);
+    else send({ content: "Done." }, null);
+    send({}, call ? "tool_calls" : "stop");
+    response.end("data: [DONE]\n\n");
+  });
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const port = (server.address() as { port: number }).port;
+  settings.config = { provider: "custom", baseUrl: `http://127.0.0.1:${port}/v1`, model: "local-test-model", apiKey: "", hasApiKey: false, thinkingLevel: "off" };
+  const workspace = await initializeWorkspace(root);
+  const agent = new DraftOneAgent(async () => ({ workspace, emit: (event) => events.push(event) }));
+  try {
+    const session = await agent.createSession();
+    const draft = await createDraft(workspace, "Partial");
+    const original = "# Partial\n\nFirst paragraph.\n\nMiddle untouched.\n\nSecond paragraph.\n";
+    await writeFile(path.join(workspace.libraryPath, draft.path), original);
+    await agent.attachDraft(session.id, draft.path);
+    await agent.send(session.id, "Improve both paragraphs.");
+    const [proposal] = await agent.listDraftEdits();
+    expect(proposal).toBeTruthy();
+
+    // User manually edits the first paragraph on disk.
+    const manual = "# Partial\n\nFirst edited by user.\n\nMiddle untouched.\n\nSecond paragraph.\n";
+    await writeFile(path.join(workspace.libraryPath, draft.path), manual);
+
+    // Rejecting or accepting the conflicting hunk 0 fails safely without overwriting manual edit.
+    await expect(agent.reviewDraftEdit(session.id, proposal.id, 0, 0, true)).rejects.toThrow("draft changed or moved");
+    // Accepting hunk 1 succeeds and preserves the user's manual edit in paragraph 1.
+    const result = await agent.reviewDraftEdit(session.id, proposal.id, 0, 1, true);
+    expect(result.pending).toBeNull();
+    expect(await readMarkdown(workspace, draft.path)).toBe("# Partial\n\nFirst edited by user.\n\nMiddle untouched.\n\nSecond AI.\n");
+  } finally {
+    await agent.dispose();
+    server.closeAllConnections();
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+    await rm(root, { recursive: true, force: true });
+  }
+});

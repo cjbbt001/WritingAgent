@@ -1,5 +1,5 @@
-import { stripFrontmatter } from "../shared/frontmatter";
-import type { ExportTheme } from "../shared/types";
+import { stripFrontmatter } from "../../../shared/frontmatter";
+import type { ExportTheme } from "../../../shared/types";
 
 interface ThemeSpec {
   bg: string;
@@ -60,7 +60,6 @@ function escapeHtml(text: string): string {
 
 function renderInline(raw: string, spec: ThemeSpec): string {
   let html = escapeHtml(raw);
-  // Inline code first so markers inside code aren't parsed
   const codeSpans: string[] = [];
   html = html.replace(/`([^`]+)`/g, (_m, code: string) => {
     const idx = codeSpans.push(
@@ -68,16 +67,13 @@ function renderInline(raw: string, spec: ThemeSpec): string {
     ) - 1;
     return `\u0000CODE${idx}\u0000`;
   });
-  // Links [label](href)
   html = html.replace(/\[([^\]]+)\]\(([^)]+)\)/g, (_m, label: string, href: string) => {
     const safeHref = /^https?:\/\//i.test(href) ? href : "";
     if (!safeHref) return `<span style="color:${spec.accent};text-decoration:underline;">${label}</span>`;
     return `<a href="${safeHref}" style="color:${spec.accent};text-decoration:underline;text-underline-offset:3px;">${label}</a>`;
   });
-  // Bold & italic
   html = html.replace(/\*\*([^*]+)\*\*/g, `<strong style="font-weight:600;color:${spec.heading};">$1</strong>`);
   html = html.replace(/(^|[^*])\*([^*]+)\*(?!\*)/g, "$1<em>$2</em>");
-  // Restore code spans
   html = html.replace(/\u0000CODE(\d+)\u0000/g, (_m, index: string) => codeSpans[Number(index)] || "");
   return html;
 }
@@ -86,7 +82,7 @@ export function stripFrontmatterForExport(raw: string): string {
   return stripFrontmatter(raw).trimStart();
 }
 
-export function renderStyledHtml(rawMarkdown: string, theme: ExportTheme = "paper"): string {
+export function renderStyledHtml(rawMarkdown: string, theme: ExportTheme = "paper", customCss?: string): string {
   const spec = THEMES[theme] ?? THEMES.paper;
   const clean = stripFrontmatterForExport(rawMarkdown).replace(/\r\n/g, "\n");
   const lines = clean.split("\n");
@@ -100,7 +96,6 @@ export function renderStyledHtml(rawMarkdown: string, theme: ExportTheme = "pape
       continue;
     }
 
-    // Fenced code block
     if (/^```/.test(line.trim())) {
       const codeLines: string[] = [];
       i++;
@@ -115,14 +110,12 @@ export function renderStyledHtml(rawMarkdown: string, theme: ExportTheme = "pape
       continue;
     }
 
-    // Horizontal rule
     if (/^(?:---+|\*\*\*+|___+)\s*$/.test(line.trim())) {
       blocks.push(`<hr style="border:0;border-top:1px solid ${spec.divider};margin:24px 0;" />`);
       i++;
       continue;
     }
 
-    // Headings
     const headingMatch = line.match(/^(#{1,3})[ \t]+(.+?)\s*#*$/);
     if (headingMatch) {
       const level = headingMatch[1].length;
@@ -148,7 +141,6 @@ export function renderStyledHtml(rawMarkdown: string, theme: ExportTheme = "pape
       continue;
     }
 
-    // Blockquote
     if (/^>\s?/.test(line)) {
       const quoteLines: string[] = [];
       while (i < lines.length && /^>\s?/.test(lines[i])) {
@@ -161,7 +153,6 @@ export function renderStyledHtml(rawMarkdown: string, theme: ExportTheme = "pape
       continue;
     }
 
-    // Unordered list
     if (/^\s*[-*+]\s+/.test(line)) {
       const items: string[] = [];
       while (i < lines.length && /^\s*[-*+]\s+/.test(lines[i])) {
@@ -174,7 +165,6 @@ export function renderStyledHtml(rawMarkdown: string, theme: ExportTheme = "pape
       continue;
     }
 
-    // Ordered list
     if (/^\s*\d+\.\s+/.test(line)) {
       const items: string[] = [];
       while (i < lines.length && /^\s*\d+\.\s+/.test(lines[i])) {
@@ -187,7 +177,6 @@ export function renderStyledHtml(rawMarkdown: string, theme: ExportTheme = "pape
       continue;
     }
 
-    // Paragraph (merge consecutive plain lines)
     const paraLines: string[] = [];
     while (
       i < lines.length &&
@@ -202,11 +191,14 @@ export function renderStyledHtml(rawMarkdown: string, theme: ExportTheme = "pape
     );
   }
 
-  return `<section style="font-family:-apple-system,BlinkMacSystemFont,'PingFang SC','Segoe UI','Microsoft YaHei',sans-serif;background:${spec.bg};color:${spec.text};max-width:680px;margin:0 auto;padding:8px 4px;word-break:break-word;">${blocks.join("")}</section>`;
+  const safeCss = customCss?.trim().replace(/<\/style/gi, "<\\/style");
+  const styleBlock = safeCss ? `<style>${safeCss}</style>` : "";
+  return `${styleBlock}<section class="draft-one-export" style="font-family:-apple-system,BlinkMacSystemFont,'PingFang SC','Segoe UI','Microsoft YaHei',sans-serif;background:${spec.bg};color:${spec.text};max-width:680px;margin:0 auto;padding:8px 4px;word-break:break-word;">${blocks.join("")}</section>`;
 }
 
-export function buildStandaloneHtml(title: string, rawMarkdown: string, theme: ExportTheme = "paper"): string {
+export function buildStandaloneHtml(title: string, rawMarkdown: string, theme: ExportTheme = "paper", customCss?: string): string {
   const bodyHtml = renderStyledHtml(rawMarkdown, theme);
+  const safeCss = customCss?.trim().replace(/<\/style/gi, "<\\/style") ?? "";
   return `<!DOCTYPE html>
 <html lang="zh-CN">
 <head>
@@ -216,7 +208,7 @@ export function buildStandaloneHtml(title: string, rawMarkdown: string, theme: E
   <style>
     body { margin: 0; padding: 48px 24px; background: #fafafa; color: #1d1d1f; }
     main { max-width: 720px; margin: 0 auto; padding: 44px 48px; background: #ffffff; border-radius: 12px; box-shadow: 0 1px 4px rgba(0,0,0,0.05); }
-    @media (max-width: 640px) { body { padding: 16px 12px; } main { padding: 24px 20px; } }
+    @media (max-width: 640px) { body { padding: 16px 12px; } main { padding: 24px 20px; } }${safeCss ? `\n    ${safeCss}` : ""}
   </style>
 </head>
 <body>

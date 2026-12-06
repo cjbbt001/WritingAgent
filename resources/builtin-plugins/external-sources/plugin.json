@@ -1,0 +1,15 @@
+{
+  "id": "external-sources",
+  "name": "External Knowledge Sources",
+  "version": "1.0.0",
+  "description": "Mount local Obsidian vaults or Zotero Markdown folders as read-only reference libraries.",
+  "permissions": ["read:external-path", "read:library"],
+  "main": "main.mjs",
+  "configSchema": {
+    "sources": {
+      "type": "string[]",
+      "label": "External folders (Alias=Path or Path per line)",
+      "default": []
+    }
+  }
+}

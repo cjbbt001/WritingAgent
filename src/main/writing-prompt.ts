@@ -9,6 +9,7 @@ export function buildWritingSystemPrompt(
   config: ModelConfig,
   customInstructions = "",
   styleContext?: StylePromptContext | null,
+  pluginPrompts?: string[],
 ): string {
   const runtime = {
     product: "Draft One",
@@ -30,6 +31,9 @@ export function buildWritingSystemPrompt(
       `Active writing style preset: "${style.name}"`,
       ...(style.platform ? [`Target platform / format: ${style.platform}`] : []),
       ...(style.rules ? [`Voice and constraints:\n${style.rules}`] : []),
+      ...(style.forbiddenWords?.length
+        ? [`Forbidden words / phrases to strictly avoid: ${style.forbiddenWords.join(", ")}`]
+        : []),
     ];
     if (samples?.length) {
       styleLines.push(
@@ -38,6 +42,10 @@ export function buildWritingSystemPrompt(
       );
     }
     sections.push(styleLines.join("\n"));
+  }
+  for (const fragment of pluginPrompts ?? []) {
+    const trimmed = fragment.trim();
+    if (trimmed) sections.push(trimmed);
   }
   const extra = customInstructions.trim();
   if (extra) {

@@ -5,13 +5,15 @@ import path from "node:path";
 import { Type } from "typebox";
 import { createAgentSession, DefaultResourceLoader, defineTool, ModelRuntime, SessionManager, type AgentSession } from "@earendil-works/pi-coding-agent";
 import type { Model, TextContent, ThinkingContent } from "@earendil-works/pi-ai";
-import type { AgentEvent, AgentMessage, ChatSessionSummary, DraftEditMode, DraftReviewResult, DraftSelection, ModelConfig, PendingDraftEdit, ThinkingLevel, UiPreferences, WorkspaceInfo } from "../shared/types";
-import { applyDraftChanges, draftChanges } from "../shared/draft-changes";
-import { listMarkdown, readMarkdown, searchLibrary, saveDraft, saveMarkdown, createDraft, getDraftContext, getPinnedMaterialsContext } from "./workspace";
+import type { AgentEvent, AgentMessage, ChatSessionSummary, DraftChange, DraftEditMode, DraftReviewResult, DraftSelection, MarkdownFile, ModelConfig, PendingDraftEdit, ThinkingLevel, UiPreferences, WorkspaceInfo } from "../shared/types";
+import { applyDraftChanges, relocateDraftChanges } from "../shared/draft-changes";
+import { isExternalDocumentPath, listMarkdown, readMarkdown, searchLibrary, saveDraft, saveMarkdown, createDraft, getDraftContext, getPinnedMaterialsContext } from "./workspace";
+import { recordSnapshot } from "./history";
 import { combineFrontmatter, parseFrontmatter, stripFrontmatter } from "../shared/frontmatter";
 import { builtinModel, isLocalEndpoint } from "./model-catalog";
 import * as settingsStore from "./settings";
 import { buildWritingSystemPrompt, type StylePromptContext } from "./writing-prompt";
+import type { DraftEditProposalInput, PluginHost } from "./plugin-host";
 
 interface SessionMetadata {
   id: string;
@@ -57,8 +59,8 @@ function markdownTitle(content: string): string {
   return stripFrontmatter(content).match(/^#\s+(.+)$/m)?.[1]?.trim() || "Untitled";
 }
 
-function modelSignature(config: ModelConfig, customInstructions = "", styleKey = ""): string {
-  return createHash("sha256").update(JSON.stringify([config.profileId, config.provider, config.baseUrl, config.model, config.apiKey, config.supportsReasoning, config.thinkingLevelMap, customInstructions, styleKey])).digest("hex");
+function modelSignature(config: ModelConfig, customInstructions = "", styleKey = "", pluginSig = ""): string {
+  return createHash("sha256").update(JSON.stringify([config.profileId, config.provider, config.baseUrl, config.model, config.apiKey, config.supportsReasoning, config.thinkingLevelMap, customInstructions, styleKey, pluginSig])).digest("hex");
 }
 
 async function resolveStyleContext(workspace: WorkspaceInfo, ui: Partial<UiPreferences>): Promise<StylePromptContext | null> {
@@ -107,7 +109,10 @@ export class DraftOneAgent {
   private metadataWrites: Promise<void> = Promise.resolve();
   private readonly titleRequests = new Set<AbortController>();
 
-  constructor(private readonly getContext: () => Promise<AgentHostContext>) {}
+  constructor(
+    private readonly getContext: () => Promise<AgentHostContext>,
+    private readonly pluginHost?: PluginHost,
+  ) {}
 
   private async readMetadata(workspace: WorkspaceInfo): Promise<SessionMetadata[]> {
     try { return JSON.parse(await fs.readFile(metadataPath(workspace), "utf8")) as SessionMetadata[]; }
@@ -166,6 +171,45 @@ export class DraftOneAgent {
     return { runtime, model, providerId };
   }
 
+  private async listAllDocuments(workspace: WorkspaceInfo): Promise<MarkdownFile[]> {
+    const local = await listMarkdown(workspace);
+    if (!this.pluginHost) return local;
+    const external = await this.pluginHost.listExternalDocuments(workspace);
+    return [...local, ...external];
+  }
+
+  private async readAnyDocument(workspace: WorkspaceInfo, relativePath: string): Promise<string> {
+    if (this.pluginHost && isExternalDocumentPath(relativePath)) {
+      return this.pluginHost.readExternalDocument(workspace, relativePath);
+    }
+    return readMarkdown(workspace, relativePath);
+  }
+
+  private async resolvePinnedContext(workspace: WorkspaceInfo, pinnedPaths: string[]): Promise<string> {
+    const unique = [...new Set(pinnedPaths.map((p) => p.trim()).filter(Boolean))].slice(0, 4);
+    if (!unique.length) return "";
+    if (!this.pluginHost || !unique.some((p) => isExternalDocumentPath(p))) {
+      return getPinnedMaterialsContext(workspace, unique);
+    }
+    const all = await this.listAllDocuments(workspace);
+    const sections: string[] = [];
+    for (const relativePath of unique) {
+      const file = all.find((item) => item.path === relativePath);
+      if (!file) continue;
+      try {
+        const content = stripFrontmatter(await this.readAnyDocument(workspace, file.path)).trim();
+        const limit = 4000;
+        const excerpt = content.length > limit
+          ? `${content.slice(0, limit)}\n...(truncated; call read_material with "${file.path}" for full text)`
+          : content;
+        sections.push(`### Reference: ${file.title} (${file.path}${file.readOnly ? ` · Read-only: ${file.sourceLabel || "External"}` : ""})\n${excerpt}`);
+      } catch {
+        // Skip unreadable references cleanly
+      }
+    }
+    return sections.length ? `Pinned library references:\n\n${sections.join("\n\n")}` : "";
+  }
+
   private async makeTools(workspace: WorkspaceInfo, sessionId: string, emit: (event: AgentEvent) => void) {
     const searchTool = defineTool({
       name: "search_library",
@@ -179,9 +223,13 @@ export class DraftOneAgent {
         })),
       }),
       execute: async (_id, { query, collection }) => {
-        const results = await searchLibrary(workspace, query, collection);
+        const localResults = await searchLibrary(workspace, query, collection);
+        const externalResults = this.pluginHost && (!collection || collection === "library")
+          ? (await this.pluginHost.searchExternalDocuments(workspace, query)).slice(0, 8)
+          : [];
+        const results = [...localResults, ...externalResults].slice(0, 10);
         return { content: [{ type: "text" as const, text: results.length
-          ? results.map((result) => `- ${result.title} (${result.path})\n  ${result.excerpt}`).join("\n")
+          ? results.map((result) => `- ${result.title} (${result.path})${result.readOnly ? ` [Read-only: ${result.sourceLabel || "External"}]` : ""}\n  ${result.excerpt}`).join("\n")
           : "No matching document was found. Try a shorter or different keyword." }], details: {} };
       },
     });
@@ -192,9 +240,9 @@ export class DraftOneAgent {
       promptSnippet: "Read a library document in full.",
       parameters: Type.Object({ path: Type.String({ minLength: 1, description: "Exact library-relative path from search_library or the user, such as published/Article.md." }) }),
       execute: async (_id, { path: relativePath }) => {
-        const file = (await listMarkdown(workspace)).find((item) => item.path === relativePath);
+        const file = (await this.listAllDocuments(workspace)).find((item) => item.path === relativePath);
         if (!file) throw new Error("The requested Markdown document was not found in the library.");
-        return { content: [{ type: "text" as const, text: `Source: ${file.title}\nPath: ${file.path}\n\n${await readMarkdown(workspace, file.path)}` }], details: {} };
+        return { content: [{ type: "text" as const, text: `Source: ${file.title}\nPath: ${file.path}\n\n${await this.readAnyDocument(workspace, file.path)}` }], details: {} };
       },
     });
     const readDraftTool = defineTool({
@@ -298,10 +346,101 @@ export class DraftOneAgent {
         return { content: [{ type: "text" as const, text: `Draft saved: ${created.path}\nTitle: ${markdownTitle(content)}\nKeep source links in the References section.` }], details: {} };
       },
     });
-    return [searchTool, readTool, readDraftTool, editTool, writeTool];
+    const baseTools = [searchTool, readTool, readDraftTool, editTool, writeTool];
+    if (!this.pluginHost) return baseTools;
+    const baseNames = new Set(baseTools.map((tool) => tool.name));
+    const pluginTools = await this.pluginHost.getAgentTools(workspace);
+    const extraTools = pluginTools
+      .filter((pt) => pt.name && !baseNames.has(pt.name))
+      .map((pt) =>
+        defineTool({
+          name: pt.name,
+          label: pt.label || pt.name,
+          description: pt.description,
+          promptSnippet: pt.promptSnippet,
+          parameters: (pt.parameters as any) ?? Type.Object({}),
+          execute: async (_id, params) => {
+            const text = await pt.execute((params ?? {}) as Record<string, unknown>, {
+              proposeDraftEdit: (proposal) => this.proposePluginDraftEdit(workspace, sessionId, proposal),
+            });
+            return { content: [{ type: "text" as const, text }], details: {} };
+          },
+        }),
+      );
+    return [...baseTools, ...extraTools];
   }
 
-  private async createRecord(workspace: WorkspaceInfo, metadata: SessionMetadata, manager: SessionManager, emit: (event: AgentEvent) => void, config: ModelConfig, customInstructions?: string, styleContext?: StylePromptContext | null): Promise<SessionRecord> {
+  private async proposePluginDraftEdit(
+    workspace: WorkspaceInfo,
+    sessionId: string,
+    proposal: DraftEditProposalInput,
+  ): Promise<string> {
+    const targetPath = proposal.path || this.runs.get(sessionId)?.draftPath;
+    if (!targetPath) throw new Error("No draft is currently open to edit.");
+    const existing = (await listMarkdown(workspace)).find((item) => item.path === targetPath && item.collection === "drafts");
+    if (!existing) throw new Error("The requested file is not a draft.");
+    const currentContent = await this.turnDraftContent(workspace, sessionId, targetPath);
+    const pending = this.runs.get(sessionId)?.edits.get(targetPath);
+
+    if (proposal.fullContent !== undefined) {
+      const originalDoc = pending?.originalContent ?? currentContent;
+      const existingFrontmatter = parseFrontmatter(originalDoc).rawFrontmatter;
+      const proposedContent =
+        existingFrontmatter && !parseFrontmatter(proposal.fullContent).rawFrontmatter
+          ? combineFrontmatter(existingFrontmatter, proposal.fullContent)
+          : proposal.fullContent;
+      this.runs.get(sessionId)?.edits.set(targetPath, {
+        id: pending?.id || randomUUID(),
+        workspacePath: workspace.path,
+        sessionId,
+        path: targetPath,
+        title: existing.title,
+        originalContent: originalDoc,
+        proposedContent,
+        fullRewrite: true,
+        summary: proposal.summary?.trim() || "Plugin proposal",
+      });
+      return `Edit proposal prepared for ${targetPath}.`;
+    }
+
+    if (proposal.oldText !== undefined && proposal.newText !== undefined) {
+      const normalizedCurrent = currentContent.replace(/\r\n/g, "\n");
+      const normalizedOld = proposal.oldText.replace(/\r\n/g, "\n");
+      const normalizedNew = proposal.newText.replace(/\r\n/g, "\n");
+      const editBase = pending?.proposedContent.replace(/\r\n/g, "\n") ?? normalizedCurrent;
+      const idx = editBase.indexOf(normalizedOld);
+      if (idx === -1) throw new Error("Could not find oldText in the draft.");
+      if (editBase.indexOf(normalizedOld, idx + 1) >= 0) throw new Error("oldText occurs more than once in the draft.");
+      const revised = editBase.slice(0, idx) + normalizedNew + editBase.slice(idx + normalizedOld.length);
+      const proposedContent = currentContent.includes("\r\n") ? revised.replace(/\n/g, "\r\n") : revised;
+      this.runs.get(sessionId)?.edits.set(targetPath, {
+        id: pending?.id || randomUUID(),
+        workspacePath: workspace.path,
+        sessionId,
+        path: targetPath,
+        title: existing.title,
+        originalContent: pending?.originalContent ?? currentContent,
+        proposedContent,
+        summary: proposal.summary?.trim() || undefined,
+        fullRewrite: pending?.fullRewrite,
+      });
+      return `Edit proposal prepared for ${targetPath}.`;
+    }
+
+    throw new Error("Plugin draft edit proposal must specify oldText/newText or fullContent.");
+  }
+
+  private async createRecord(
+    workspace: WorkspaceInfo,
+    metadata: SessionMetadata,
+    manager: SessionManager,
+    emit: (event: AgentEvent) => void,
+    config: ModelConfig,
+    customInstructions?: string,
+    styleContext?: StylePromptContext | null,
+    pluginPrompts?: string[],
+    pluginSig = "",
+  ): Promise<SessionRecord> {
     if (!config.apiKey && !isLocalEndpoint(new URL(config.baseUrl))) throw new Error("Add an API key in model settings before starting a writing session.");
     const { runtime, model } = await this.createRuntime(config);
     const tools = await this.makeTools(workspace, metadata.id, emit);
@@ -314,7 +453,7 @@ export class DraftOneAgent {
       noPromptTemplates: true,
       noThemes: true,
       noContextFiles: true,
-      systemPrompt: buildWritingSystemPrompt(config, customInstructions, styleContext),
+      systemPrompt: buildWritingSystemPrompt(config, customInstructions, styleContext, pluginPrompts),
       appendSystemPrompt: [],
     });
     await resourceLoader.reload();
@@ -331,7 +470,7 @@ export class DraftOneAgent {
       customTools: tools,
     });
     const styleKey = styleContext ? JSON.stringify(styleContext) : "";
-    const record: SessionRecord = { manager, session, metadata, configSignature: modelSignature(config, customInstructions, styleKey) };
+    const record: SessionRecord = { manager, session, metadata, configSignature: modelSignature(config, customInstructions, styleKey, pluginSig) };
     session.subscribe((event) => {
       const toolEvent = event as { type: string; toolCallId?: string; toolName?: string; isError?: boolean; result?: { content?: Array<{ type: string; text?: string }> } };
       if (event.type === "message_update" && event.assistantMessageEvent.type === "text_delta") {
@@ -396,37 +535,59 @@ export class DraftOneAgent {
       if (!workspace || !edit || edit.sessionId !== sessionId || edit.workspacePath !== workspace.path || (edit.revision ?? 0) !== revision) {
         throw new Error("This proposal has changed. Reopen it and try again.");
       }
-      const changes = draftChanges(edit);
-      if (index !== null && (!Number.isInteger(index) || !changes[index])) throw new Error("Unknown draft change.");
-      const selected = index === null ? changes : [changes[index]];
-      const remaining = index === null ? [] : changes.filter((_, offset) => offset !== index);
+      const disk = await readMarkdown(workspace, edit.path).catch(() => null);
+      if (disk === null) {
+        throw new Error("The draft changed or moved. Open it and ask the agent to regenerate the proposal.");
+      }
+      const relocated = relocateDraftChanges(edit, disk);
+      if (index !== null && (!Number.isInteger(index) || !relocated[index])) throw new Error("Unknown draft change.");
+      const selected = index === null
+        ? relocated.filter((item) => !item.stale)
+        : (relocated[index].stale ? [] : [relocated[index]]);
       let saved: DraftReviewResult["saved"];
+      let shiftStart = Number.POSITIVE_INFINITY;
+      let shiftDelta = 0;
       if (accept) {
-        const disk = await readMarkdown(workspace, edit.path).catch(() => null);
-        if (disk !== edit.originalContent) {
+        if (!selected.length) {
           throw new Error("The draft changed or moved. Open it and ask the agent to regenerate the proposal.");
         }
-        const content = applyDraftChanges(edit.originalContent, selected);
-        const file = await saveMarkdown(workspace, edit.path, content, edit.originalContent, "drafts");
+        const content = applyDraftChanges(
+          disk,
+          selected.map((item) => ({ from: item.currentFrom, to: item.currentTo, text: item.text })),
+        );
+        await recordSnapshot(workspace, edit.path, disk, "pre-ai", edit.summary);
+        const file = await saveMarkdown(workspace, edit.path, content, disk, "drafts", "manual");
         saved = { file, content };
         if (index !== null) {
-          const change = changes[index];
-          const shift = change.text.length - (change.to - change.from);
-          for (let offset = index; offset < remaining.length; offset++) {
-            const next = remaining[offset];
-            remaining[offset] = { ...next, from: next.from + shift, to: next.to + shift };
-          }
+          const target = relocated[index];
+          shiftStart = target.currentTo;
+          shiftDelta = target.text.length - (target.currentTo - target.currentFrom);
         }
       }
-      const originalContent = saved?.content ?? edit.originalContent;
-      const pending = remaining.length ? {
+      const remainingRelocated = index === null ? [] : relocated.filter((item) => item.index !== index);
+      const nextChanges: DraftChange[] = remainingRelocated.map((item) => {
+        const shiftedFrom = item.currentFrom >= shiftStart ? item.currentFrom + shiftDelta : item.currentFrom;
+        const shiftedTo = item.currentTo >= shiftStart ? item.currentTo + shiftDelta : item.currentTo;
+        return {
+          from: shiftedFrom,
+          to: shiftedTo,
+          text: item.text,
+          ...(item.originalText !== undefined ? { originalText: item.originalText } : {}),
+          ...(item.beforeContext !== undefined ? { beforeContext: item.beforeContext } : {}),
+          ...(item.afterContext !== undefined ? { afterContext: item.afterContext } : {}),
+          ...(item.stale ? { stale: true } : {}),
+        };
+      });
+      const originalContent = saved?.content ?? disk;
+      const hasValidRemaining = nextChanges.some((item) => !item.stale);
+      const pending = hasValidRemaining ? {
         ...edit,
         path: saved?.file.path ?? edit.path,
         title: saved?.file.title ?? edit.title,
         revision: revision + 1,
         originalContent,
-        proposedContent: applyDraftChanges(originalContent, remaining),
-        changes: remaining,
+        proposedContent: applyDraftChanges(originalContent, nextChanges.filter((item) => !item.stale)),
+        changes: nextChanges,
       } : null;
       if (pending) this.pendingEdits.set(editId, pending);
       else this.pendingEdits.delete(editId);
@@ -518,6 +679,10 @@ export class DraftOneAgent {
       for (const edit of this.pendingEdits.values()) {
         if (edit.workspacePath === workspace.path && edit.path === oldPath) this.pendingEdits.delete(edit.id);
       }
+    } else if (newPath !== oldPath) {
+      for (const edit of this.pendingEdits.values()) {
+        if (edit.workspacePath === workspace.path && edit.path === oldPath) edit.path = newPath;
+      }
     }
     for (const metadata of await this.readMetadata(workspace)) {
       if (metadata.draftPath !== oldPath) continue;
@@ -601,15 +766,21 @@ export class DraftOneAgent {
         }
         const config = await settingsStore.getModelConfig();
         const ui = await readUiSafe();
-        const styleContext = await resolveStyleContext(workspace, ui);
+        const draftStyleId = run.original ? parseFrontmatter(run.original).meta.style : undefined;
+        const effectiveStyleId = draftStyleId || ui.activeStyleId;
+        const styleContext = this.pluginHost
+          ? await this.pluginHost.resolveStyleContext(workspace, effectiveStyleId)
+          : await resolveStyleContext(workspace, { ...ui, activeStyleId: effectiveStyleId });
+        const pluginPrompts = this.pluginHost ? await this.pluginHost.resolvePromptFragments(workspace) : [];
+        const pluginSig = this.pluginHost ? await this.pluginHost.getSignature(workspace) : "";
         const styleKey = styleContext ? JSON.stringify(styleContext) : "";
         const firstTurn = !record.manager.buildSessionContext().messages.some((message) => message.role === "user");
-        if (record.session && record.configSignature !== modelSignature(config, ui.customInstructions, styleKey)) {
+        if (record.session && record.configSignature !== modelSignature(config, ui.customInstructions, styleKey, pluginSig)) {
           await record.session.dispose();
           record.session = undefined;
         }
         if (!record.session) {
-          record = await this.createRecord(workspace, record.metadata, record.manager, emit, config, ui.customInstructions, styleContext);
+          record = await this.createRecord(workspace, record.metadata, record.manager, emit, config, ui.customInstructions, styleContext, pluginPrompts, pluginSig);
           this.records.set(sessionId, record);
         }
         if (run.cancelled) return;
@@ -620,7 +791,7 @@ export class DraftOneAgent {
         emit({ type: "response-start", ...identity });
         const selectionContext = selection ? "\n\nSelected passage and surrounding text: " + JSON.stringify(selection) : "";
         const draftContext = run.draftPath ? await getDraftContext(workspace, run.draftPath, run.original) : "";
-        const pinnedContext = pinnedPaths?.length ? await getPinnedMaterialsContext(workspace, pinnedPaths) : "";
+        const pinnedContext = pinnedPaths?.length ? await this.resolvePinnedContext(workspace, pinnedPaths) : "";
         const contextBlocks = [draftContext, pinnedContext].filter(Boolean).join("\n\n");
         const prompt = contextBlocks
           ? `${text}\n\n<writing-context>\n${contextBlocks}${selectionContext}\n</writing-context>`

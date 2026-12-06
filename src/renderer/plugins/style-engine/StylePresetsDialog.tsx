@@ -1,7 +1,7 @@
 import { useState } from "react";
-import { Plus, Trash2, X } from "lucide-react";
-import type { MarkdownFile, WritingStyle } from "../shared/types";
-import { useLanguage } from "./i18n";
+import { Plus, Sparkles, Trash2, X } from "lucide-react";
+import type { MarkdownFile, WritingStyle } from "../../../shared/types";
+import { useLanguage } from "../../i18n";
 
 interface Props {
   styles: WritingStyle[];
@@ -14,15 +14,25 @@ interface Props {
 export function StylePresetsDialog({ styles, activeStyleId, libraryFiles, onSave, onClose }: Props) {
   const t = useLanguage();
   const [list, setList] = useState<WritingStyle[]>(() =>
-    styles.map((item) => ({ ...item, referencePaths: [...item.referencePaths] })),
+    styles.map((item) => ({
+      ...item,
+      forbiddenWords: [...(item.forbiddenWords ?? [])],
+      referencePaths: [...item.referencePaths],
+    })),
   );
   const [selectedId, setSelectedId] = useState<string>(() => activeStyleId || styles[0]?.id || "");
   const [saving, setSaving] = useState(false);
+  const [extractMode, setExtractMode] = useState(false);
+  const [extractPaths, setExtractPaths] = useState<string[]>([]);
+  const [extractName, setExtractName] = useState("");
+  const [extracting, setExtracting] = useState(false);
+  const [extractError, setExtractError] = useState("");
 
   const selected = list.find((item) => item.id === selectedId) ?? list[0] ?? null;
   const selectableSamples = libraryFiles.filter(
     (file) => file.collection !== "drafts" && !selected?.referencePaths.includes(file.path),
   );
+  const extractCandidates = libraryFiles.filter((file) => file.collection !== "drafts");
 
   const updateSelected = (patch: Partial<WritingStyle>) => {
     if (!selected) return;
@@ -60,6 +70,24 @@ export function StylePresetsDialog({ styles, activeStyleId, libraryFiles, onSave
     }
   };
 
+  const handleExtract = async () => {
+    if (!extractPaths.length || !window.draftOne?.extractStyleFromSamples) return;
+    setExtracting(true);
+    setExtractError("");
+    try {
+      const created = await window.draftOne.extractStyleFromSamples(extractPaths, extractName);
+      setList((current) => [...current, created]);
+      setSelectedId(created.id);
+      setExtractMode(false);
+      setExtractPaths([]);
+      setExtractName("");
+    } catch (cause) {
+      setExtractError(cause instanceof Error ? cause.message : String(cause));
+    } finally {
+      setExtracting(false);
+    }
+  };
+
   return (
     <div
       className="dialog-scrim"
@@ -89,20 +117,89 @@ export function StylePresetsDialog({ styles, activeStyleId, libraryFiles, onSave
               <button
                 key={item.id}
                 type="button"
-                className={`sidebar-row ${selected?.id === item.id ? "selected" : ""}`}
-                onClick={() => setSelectedId(item.id)}
+                className={`sidebar-row ${!extractMode && selected?.id === item.id ? "selected" : ""}`}
+                onClick={() => {
+                  setExtractMode(false);
+                  setSelectedId(item.id);
+                }}
               >
                 <span>{item.name || t("Untitled")}</span>
               </button>
             ))}
-            <button type="button" className="sidebar-row muted-action" onClick={addStyle}>
+            <button
+              type="button"
+              className="sidebar-row muted-action"
+              onClick={() => {
+                setExtractMode(false);
+                addStyle();
+              }}
+            >
               <Plus size={13} />
               <span>{t("New style")}</span>
             </button>
+            {typeof window.draftOne?.extractStyleFromSamples === "function" && (
+              <button
+                type="button"
+                className={`sidebar-row muted-action ${extractMode ? "selected" : ""}`}
+                onClick={() => {
+                  setExtractError("");
+                  setExtractMode(true);
+                }}
+              >
+                <Sparkles size={13} />
+                <span>{t("Extract from articles")}</span>
+              </button>
+            )}
           </aside>
 
           <div className="styles-editor-pane">
-            {selected ? (
+            {extractMode ? (
+              <div className="style-extract-pane">
+                <label className="field-label" htmlFor="extract-style-name">
+                  {t("Style name (optional)")}
+                </label>
+                <input
+                  id="extract-style-name"
+                  className="text-field"
+                  value={extractName}
+                  placeholder={t("e.g. Architecture Essay")}
+                  onChange={(event) => setExtractName(event.target.value)}
+                />
+                <label className="field-label">{t("Select 1–5 published or library articles")}</label>
+                <div className="style-extract-list">
+                  {extractCandidates.map((file) => {
+                    const checked = extractPaths.includes(file.path);
+                    return (
+                      <label key={file.path} className="style-extract-item">
+                        <input
+                          type="checkbox"
+                          checked={checked}
+                          disabled={!checked && extractPaths.length >= 5}
+                          onChange={(event) => {
+                            if (event.target.checked) setExtractPaths((prev) => [...prev, file.path].slice(0, 5));
+                            else setExtractPaths((prev) => prev.filter((p) => p !== file.path));
+                          }}
+                        />
+                        <span>{file.title}</span>
+                        <small>{file.path}</small>
+                      </label>
+                    );
+                  })}
+                  {!extractCandidates.length && <div className="list-empty">{t("No items")}</div>}
+                </div>
+                {extractError && <p className="plugin-error">{extractError}</p>}
+                <div className="style-extract-actions">
+                  <button
+                    type="button"
+                    className="primary-button"
+                    disabled={extracting || !extractPaths.length}
+                    onClick={() => void handleExtract()}
+                  >
+                    <Sparkles size={13} /> {extracting ? t("Extracting…") : t("Extract style draft")}
+                  </button>
+                </div>
+              </div>
+            ) : selected ? (
               <>
                 <label className="field-label" htmlFor="style-name">
                   {t("Style name")}
@@ -133,6 +230,24 @@ export function StylePresetsDialog({ styles, activeStyleId, libraryFiles, onSave
                   rows={5}
                   value={selected.rules}
                   onChange={(event) => updateSelected({ rules: event.target.value })}
+                />
+
+                <label className="field-label" htmlFor="style-forbidden">
+                  {t("Forbidden words (comma-separated)")}
+                </label>
+                <input
+                  id="style-forbidden"
+                  className="text-field"
+                  value={(selected.forbiddenWords ?? []).join(", ")}
+                  placeholder={t("e.g. empower, synergy, in conclusion")}
+                  onChange={(event) =>
+                    updateSelected({
+                      forbiddenWords: event.target.value
+                        .split(/[,，\n]/)
+                        .map((item) => item.trim())
+                        .filter(Boolean),
+                    })
+                  }
                 />
 
                 <label className="field-label" htmlFor="style-sample-select">

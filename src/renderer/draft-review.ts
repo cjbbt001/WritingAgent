@@ -1,12 +1,13 @@
 import { diffChars } from "diff";
 import { DOMSerializer, type Node } from "@milkdown/kit/prose/model";
 import { Decoration, DecorationSet } from "@milkdown/kit/prose/view";
-import { draftChanges } from "../shared/draft-changes";
-import { parseFrontmatter } from "../shared/frontmatter";
+import { relocateDraftChanges } from "../shared/draft-changes";
+import { combineFrontmatter, parseFrontmatter } from "../shared/frontmatter";
 import type { PendingDraftEdit } from "../shared/types";
 
 export interface InlineReview {
   edit: PendingDraftEdit;
+  currentContent?: string;
   disabled: boolean;
   acceptLabel: string;
   rejectLabel: string;
@@ -15,12 +16,24 @@ export interface InlineReview {
   onResolve: (index: number, accept: boolean) => void;
 }
 
-export function reviewDecorations(doc: Node, review: InlineReview, parse: (markdown: string) => Node | null): DecorationSet {
+export function reviewDecorations(
+  doc: Node,
+  review: InlineReview,
+  parse: (markdown: string) => Node | null,
+  editorMarkdown?: string,
+): DecorationSet {
   const parsedOriginal = parseFrontmatter(review.edit.originalContent);
-  const fmOffset = parsedOriginal.rawFrontmatter
-    ? review.edit.originalContent.length - parsedOriginal.body.length
+  const fullCurrent =
+    review.currentContent ??
+    (editorMarkdown !== undefined
+      ? combineFrontmatter(parsedOriginal.rawFrontmatter, editorMarkdown)
+      : review.edit.originalContent);
+  const relocated = relocateDraftChanges(review.edit, fullCurrent).filter((item) => !item.stale);
+  const parsedCurrent = parseFrontmatter(fullCurrent);
+  const fmOffset = parsedCurrent.rawFrontmatter
+    ? fullCurrent.length - parsedCurrent.body.length
     : 0;
-  const source = parsedOriginal.body;
+  const source = parsedCurrent.body;
   const blocks: { from: number; to: number; start: number; end: number }[] = [];
   let visible = "";
   doc.forEach((block, offset) => {
@@ -43,13 +56,13 @@ export function reviewDecorations(doc: Node, review: InlineReview, parse: (markd
 
   const serializer = DOMSerializer.fromSchema(doc.type.schema);
   const decorations: Decoration[] = [];
-  const changes = draftChanges(review.edit);
-  for (const [index, rawChange] of changes.entries()) {
+  for (const item of relocated) {
     const change = {
-      from: Math.max(0, rawChange.from - fmOffset),
-      to: Math.max(0, rawChange.to - fmOffset),
-      text: rawChange.text,
+      from: Math.max(0, item.currentFrom - fmOffset),
+      to: Math.max(0, item.currentTo - fmOffset),
+      text: item.text,
     };
+    const index = item.index;
     const group = String(index);
     const whole = change.from === 0 && change.to === source.length;
     const intersecting = ranges.filter(({ from, to }) => from < change.to && to > change.from);
@@ -123,4 +136,28 @@ export function reviewDecorations(doc: Node, review: InlineReview, parse: (markd
     }, { stopEvent: () => true, ignoreSelection: true, side: -1 }));
   }
   return DecorationSet.create(doc, decorations);
+}
+
+export function forbiddenWordDecorations(doc: Node, words: string[], labelPrefix = "Avoid"): Decoration[] {
+  const cleanWords = [...new Set(words.map((w) => w.trim()).filter((w) => w.length >= 2))];
+  if (!cleanWords.length) return [];
+  const escaped = cleanWords.map((w) => w.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"));
+  const regex = new RegExp(`(${escaped.join("|")})`, "gi");
+  const decorations: Decoration[] = [];
+  doc.descendants((node, pos) => {
+    if (!node.isText || !node.text) return;
+    regex.lastIndex = 0;
+    let match: RegExpExecArray | null;
+    while ((match = regex.exec(node.text)) !== null) {
+      const matched = match[0];
+      decorations.push(
+        Decoration.inline(pos + match.index, pos + match.index + matched.length, {
+          class: "forbidden-word-hint",
+          "data-forbidden-word": matched,
+          title: `${labelPrefix}: ${matched}`,
+        }),
+      );
+    }
+  });
+  return decorations;
 }

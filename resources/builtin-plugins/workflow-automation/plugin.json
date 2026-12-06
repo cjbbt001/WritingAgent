@@ -1,0 +1,40 @@
+{
+  "id": "workflow-automation",
+  "name": "Workflow Automation & Selection Actions",
+  "version": "1.0.0",
+  "description": "Quick selection rewrite actions and semi-automated research-to-outline workflows.",
+  "permissions": ["read:library", "propose:draft-edit", "register:selection-action", "register:command"],
+  "contributes": {
+    "selectionActions": [
+      {
+        "id": "polish-style",
+        "label": "Polish in style",
+        "promptFile": "actions/polish-style.md"
+      },
+      {
+        "id": "tighten-prose",
+        "label": "Tighten prose",
+        "promptFile": "actions/tighten-prose.md"
+      },
+      {
+        "id": "cite-library",
+        "label": "Support with sources",
+        "promptFile": "actions/cite-library.md"
+      }
+    ],
+    "slashCommands": [
+      {
+        "command": "/brief",
+        "title": "Topic brief",
+        "description": "Synthesize recent notes into 3–5 topic briefs",
+        "promptFile": "commands/brief.md"
+      },
+      {
+        "command": "/outline",
+        "title": "Draft outline",
+        "description": "Build a structured outline from draft and pinned sources",
+        "promptFile": "commands/outline.md"
+      }
+    ]
+  }
+}

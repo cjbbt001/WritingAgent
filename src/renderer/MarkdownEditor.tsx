@@ -5,15 +5,15 @@ import { gfm } from "@milkdown/kit/preset/gfm";
 import { Plugin } from "@milkdown/kit/prose/state";
 import { $prose, getMarkdown, replaceAll } from "@milkdown/kit/utils";
 import type { Node } from "@milkdown/kit/prose/model";
-import { type DecorationSet } from "@milkdown/kit/prose/view";
-import { reviewDecorations, type InlineReview } from "./draft-review";
-import { sameDocument } from "./document";
+import { DecorationSet } from "@milkdown/kit/prose/view";
+import { forbiddenWordDecorations, reviewDecorations, type InlineReview } from "./draft-review";
 
 interface Props {
   value: string;
   onChange: (value: string) => void;
   readOnly?: boolean;
   review?: InlineReview;
+  forbiddenWords?: string[];
   onCompositionChange?: (composing: boolean) => void;
   onSelectionChange?: (selection: { text: string; before: string; after: string } | null) => void;
   documentPath?: string;
@@ -26,6 +26,7 @@ export function MarkdownEditor({
   onChange,
   readOnly = false,
   review,
+  forbiddenWords,
   onCompositionChange,
   onSelectionChange,
   onImagePaste,
@@ -43,8 +44,10 @@ export function MarkdownEditor({
   const composing = useRef(false);
   const reviewClose = useRef<number | undefined>(undefined);
   const reviewRef = useRef<InlineReview | undefined>(review);
+  const forbiddenRef = useRef<string[] | undefined>(forbiddenWords);
   const valueRef = useRef(value);
   reviewRef.current = review;
+  forbiddenRef.current = forbiddenWords;
   valueRef.current = value;
   onChangeRef.current = onChange;
   readOnlyRef.current = readOnly;
@@ -52,7 +55,9 @@ export function MarkdownEditor({
   useEffect(() => {
     if (!root.current) return;
     let cancelled = false;
-    let decorationCache: { doc: Node; review: InlineReview; decorations: DecorationSet } | undefined;
+    let decorationCache:
+      | { doc: Node; review: InlineReview | undefined; value: string; forbiddenKey: string; decorations: DecorationSet | null }
+      | undefined;
     const instance = Editor.make()
       .config((ctx) => {
         ctx.set(rootCtx, root.current!);
@@ -89,9 +94,28 @@ export function MarkdownEditor({
           editable: () => !readOnlyRef.current,
           decorations: ({ doc }) => {
             const active = reviewRef.current;
-            if (!active || !sameDocument(valueRef.current, active.edit.originalContent)) return null;
-            if (decorationCache?.doc !== doc || decorationCache.review !== active) {
-              decorationCache = { doc, review: active, decorations: reviewDecorations(doc, active, ctx.get(parserCtx)) };
+            const words = forbiddenRef.current ?? [];
+            const forbiddenKey = words.join("|");
+            if (!active && !words.length) return null;
+            if (
+              decorationCache?.doc !== doc ||
+              decorationCache.review !== active ||
+              decorationCache.value !== valueRef.current ||
+              decorationCache.forbiddenKey !== forbiddenKey
+            ) {
+              const reviewSet = active ? reviewDecorations(doc, active, ctx.get(parserCtx), valueRef.current) : null;
+              const forbidden = forbiddenWordDecorations(doc, words);
+              const combined =
+                reviewSet && forbidden.length
+                  ? reviewSet.add(doc, forbidden)
+                  : reviewSet ?? (forbidden.length ? DecorationSet.create(doc, forbidden) : null);
+              decorationCache = {
+                doc,
+                review: active,
+                value: valueRef.current,
+                forbiddenKey,
+                decorations: combined,
+              };
             }
             return decorationCache.decorations;
           },
@@ -126,7 +150,7 @@ export function MarkdownEditor({
 
   useEffect(() => {
     editor.current?.action((ctx) => ctx.get(editorViewCtx).setProps({ editable: () => !readOnly }));
-  }, [readOnly, review]);
+  }, [readOnly, review, forbiddenWords]);
 
   useEffect(() => {
     const current = editor.current;

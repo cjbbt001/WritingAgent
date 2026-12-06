@@ -78,4 +78,12 @@ stage: review
     expect(estimateReadingMinutes(1400)).toBe(4);
     expect(estimateReadingMinutes(0)).toBe(0);
   });
+
+  it("parses, serializes, and clears document-level style bindings", () => {
+    const raw = "# Draft\n\nBody.";
+    const bound = withFrontmatter(raw, { style: "short-note" });
+    expect(bound).toBe("---\nstyle: short-note\n---\n\n# Draft\n\nBody.");
+    expect(parseFrontmatter(bound).meta.style).toBe("short-note");
+    expect(withFrontmatter(bound, { style: undefined })).toBe(raw);
+  });
 });

@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState, type ReactNode } from "react";
-import { ArrowLeft, Check, Copy, PenLine, Plus, RefreshCw, Settings2, Unplug, Trash2 } from "lucide-react";
+import { ArrowLeft, Blocks, Check, Copy, FolderOpen, PenLine, Plus, RefreshCw, Settings2, Unplug, Trash2 } from "lucide-react";
 import { translate } from "./i18n";
+import type { LoadedPluginSummary } from "../shared/plugin-types";
 import { thinkingLevels, type AppSettings, type RemoteModel, type SaveProfileInput, type ThinkingLevelMap, type UiPreferences } from "../shared/types";
 import { thinkingLabels } from "./ChatPane";
 
@@ -8,6 +9,7 @@ const pages = {
   general: { label: "General", Icon: Settings2 },
   writing: { label: "Writing", Icon: PenLine },
   models: { label: "APIs & Models", Icon: Unplug },
+  plugins: { label: "Plugins", Icon: Blocks },
 } as const;
 
 export type SettingsPage = keyof typeof pages;
@@ -17,6 +19,7 @@ interface Props {
   initialPage?: SettingsPage;
   running?: boolean;
   onPreferencesChange?: (ui: UiPreferences) => void;
+  onPluginsChange?: (plugins: LoadedPluginSummary[]) => void;
 }
 
 function SettingRow({ label, children }: { label: string; children: ReactNode }) {
@@ -28,8 +31,10 @@ function SettingRow({ label, children }: { label: string; children: ReactNode })
   );
 }
 
-export function SettingsDialog({ onClose, initialPage = "general", running = false, onPreferencesChange }: Props) {
+export function SettingsDialog({ onClose, initialPage = "general", running = false, onPreferencesChange, onPluginsChange }: Props) {
   const [settings, setSettings] = useState<AppSettings | null>(null);
+  const [plugins, setPlugins] = useState<LoadedPluginSummary[]>([]);
+  const [pluginsLoading, setPluginsLoading] = useState(false);
   const [profileId, setProfileId] = useState("");
   const [profile, setProfile] = useState<SaveProfileInput | null>(null);
   const [page, setPage] = useState<SettingsPage>(initialPage);
@@ -68,6 +73,25 @@ export function SettingsDialog({ onClose, initialPage = "general", running = fal
   }, [settings?.profiles, profileId]);
   useEffect(() => {
     if (content.current) content.current.scrollTop = 0;
+  }, [page]);
+  useEffect(() => {
+    if (page !== "plugins" || !window.draftOne?.listPlugins) return;
+    let active = true;
+    setPluginsLoading(true);
+    void window.draftOne
+      .listPlugins()
+      .then((list) => {
+        if (active) setPlugins(list);
+      })
+      .catch((error) => {
+        if (active) setStatus(String(error));
+      })
+      .finally(() => {
+        if (active) setPluginsLoading(false);
+      });
+    return () => {
+      active = false;
+    };
   }, [page]);
 
   const t = (text: string) => translate(settings?.ui.language || "en", text);
@@ -208,6 +232,60 @@ export function SettingsDialog({ onClose, initialPage = "general", running = fal
     }
   };
 
+  const togglePlugin = async (plugin: LoadedPluginSummary, enabled: boolean) => {
+    if (!window.draftOne?.setPluginEnabled) return;
+    setBusy(true);
+    setStatus("");
+    try {
+      const next = await window.draftOne.setPluginEnabled(plugin.id, enabled);
+      setPlugins(next);
+      onPluginsChange?.(next);
+    } catch (error) {
+      setStatus(String(error));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const reloadAllPlugins = async () => {
+    if (!window.draftOne?.reloadPlugins) return;
+    setBusy(true);
+    setStatus("");
+    try {
+      const next = await window.draftOne.reloadPlugins();
+      setPlugins(next);
+      onPluginsChange?.(next);
+      setStatus(t("Plugins reloaded"));
+    } catch (error) {
+      setStatus(String(error));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const openPluginsFolder = async () => {
+    if (!window.draftOne?.openPluginsFolder) return;
+    try {
+      await window.draftOne.openPluginsFolder();
+    } catch (error) {
+      setStatus(String(error));
+    }
+  };
+
+  const updatePluginConfig = async (plugin: LoadedPluginSummary, key: string, value: unknown) => {
+    if (!window.draftOne?.savePluginConfig) return;
+    setBusy(true);
+    try {
+      const next = await window.draftOne.savePluginConfig(plugin.id, { ...plugin.config, [key]: value });
+      setPlugins(next);
+      onPluginsChange?.(next);
+    } catch (error) {
+      setStatus(String(error));
+    } finally {
+      setBusy(false);
+    }
+  };
+
   return (
     <section
       className="settings-screen"
@@ -325,6 +403,130 @@ export function SettingsDialog({ onClose, initialPage = "general", running = fal
                   </SettingRow>
                 </section>
               </>
+            ) : page === "plugins" ? (
+              <div className="plugins-settings">
+                <div className="plugins-toolbar">
+                  <button type="button" className="subtle-button" disabled={busy} onClick={() => void reloadAllPlugins()}>
+                    <RefreshCw size={14} /> {t("Reload plugins")}
+                  </button>
+                  <button type="button" className="subtle-button" disabled={busy} onClick={() => void openPluginsFolder()}>
+                    <FolderOpen size={14} /> {t("Open plugins folder")}
+                  </button>
+                </div>
+                {pluginsLoading && !plugins.length ? (
+                  <p className="settings-status">{t("Loading…")}</p>
+                ) : !plugins.length ? (
+                  <p className="settings-status">{t("No plugins found")}</p>
+                ) : (
+                  <div className="plugins-list">
+                    {plugins.map((plugin) => (
+                      <article key={plugin.id} className={`plugin-card ${plugin.enabled ? "is-enabled" : "is-disabled"}`}>
+                        <div className="plugin-card-head">
+                          <div className="plugin-card-title-row">
+                            <strong>{plugin.name}</strong>
+                            <span className="plugin-version">v{plugin.version}</span>
+                            <span className={`plugin-source-badge source-${plugin.source}`}>
+                              {t(plugin.source === "workspace" ? "Workspace" : plugin.source === "user" ? "User" : "Built-in")}
+                            </span>
+                            {plugin.overridesBuiltin && (
+                              <span className="plugin-override-badge">{t("Overrides built-in")}</span>
+                            )}
+                          </div>
+                          <input
+                            className="settings-switch"
+                            type="checkbox"
+                            role="switch"
+                            aria-label={plugin.name}
+                            checked={plugin.enabled}
+                            disabled={busy}
+                            onChange={(event) => void togglePlugin(plugin, event.target.checked)}
+                          />
+                        </div>
+                        <p className="plugin-description">{plugin.description}</p>
+                        {plugin.slotBadges.length > 0 && (
+                          <div className="plugin-slots-row">
+                            {plugin.slotBadges.map((slot) => (
+                              <span key={slot} className="plugin-slot-pill">
+                                {slot}
+                              </span>
+                            ))}
+                          </div>
+                        )}
+                        {plugin.error && <p className="plugin-error">{plugin.error}</p>}
+                        {plugin.enabled && plugin.configSchema && Object.keys(plugin.configSchema).length > 0 && (
+                          <div className="plugin-config-fields">
+                            {Object.entries(plugin.configSchema).map(([key, field]) => {
+                              const value = plugin.config[key];
+                              if (field.type === "boolean") {
+                                return (
+                                  <label key={key} className="plugin-config-row">
+                                    <span>{field.label}</span>
+                                    <input
+                                      className="settings-switch"
+                                      type="checkbox"
+                                      role="switch"
+                                      checked={Boolean(value)}
+                                      onChange={(event) => void updatePluginConfig(plugin, key, event.target.checked)}
+                                    />
+                                  </label>
+                                );
+                              }
+                              if (field.type === "string[]") {
+                                const arr = Array.isArray(value) ? value.map(String) : [];
+                                const textValue = arr.join("\n");
+                                return (
+                                  <div key={key} className="plugin-config-block">
+                                    <div className="plugin-config-header">
+                                      <label className="field-label">{t(field.label)}</label>
+                                      {plugin.id === "external-sources" && window.draftOne?.chooseDirectory && (
+                                        <button
+                                          type="button"
+                                          className="subtle-button plugin-add-folder"
+                                          onClick={() => {
+                                            void window.draftOne.chooseDirectory().then((dir) => {
+                                              if (!dir) return;
+                                              if (!arr.includes(dir)) void updatePluginConfig(plugin, key, [...arr, dir]);
+                                            });
+                                          }}
+                                        >
+                                          <FolderOpen size={13} /> {t("Add folder")}
+                                        </button>
+                                      )}
+                                    </div>
+                                    <textarea
+                                      key={textValue}
+                                      className="style-rules-textarea"
+                                      rows={3}
+                                      defaultValue={textValue}
+                                      onBlur={(event) =>
+                                        void updatePluginConfig(
+                                          plugin,
+                                          key,
+                                          event.target.value.split(/\r?\n/).map((line) => line.trim()).filter(Boolean),
+                                        )
+                                      }
+                                    />
+                                  </div>
+                                );
+                              }
+                              return (
+                                <div key={key} className="plugin-config-block">
+                                  <label className="field-label">{field.label}</label>
+                                  <input
+                                    className="text-field"
+                                    defaultValue={typeof value === "string" ? value : ""}
+                                    onBlur={(event) => void updatePluginConfig(plugin, key, event.target.value)}
+                                  />
+                                </div>
+                              );
+                            })}
+                          </div>
+                        )}
+                      </article>
+                    ))}
+                  </div>
+                )}
+              </div>
             ) : profile && (
               <div className="settings-models">
                 <div className="profile-toolbar">
